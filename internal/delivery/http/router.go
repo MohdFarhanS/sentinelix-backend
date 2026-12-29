@@ -17,6 +17,7 @@ func NewRouter(
 	issueHandler *IssueHandler,
 	alertRuleHandler *AlertRuleHandler,
 	monitorHandler *MonitorHandler,
+	licenseHandler *LicenseHandler,
 	wsHandler *WSHandler,
 	jwtManager *jwt.Manager,
 	dashboardRateLimiter domain.RateLimiter,
@@ -68,6 +69,7 @@ func NewRouter(
 			r.Patch("/monitors/{id}", monitorHandler.Update)
 			r.Delete("/monitors/{id}", monitorHandler.Delete)
 			r.Get("/monitors/{id}/checks", monitorHandler.ListChecks)
+			r.Get("/license", licenseHandler.Get)
 			r.Get("/ws/projects/{id}", wsHandler.HandleConnection(frontendURL))
 		})
 	})

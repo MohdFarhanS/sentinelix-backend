@@ -15,6 +15,7 @@ type Config struct {
 	FrontendURL      string // dipakai buat CORS whitelist (06-ROADMAP.md §6 Security Checklist)
 	ResendAPIKey     string
 	EmailFromAddress string
+	LicenseKey       string
 }
 
 func Load() (*Config, error) {
@@ -29,6 +30,7 @@ func Load() (*Config, error) {
 		FrontendURL:      getEnvDefault("FRONTEND_URL", "http://localhost:3000"),
 		ResendAPIKey:     os.Getenv("RESEND_API_KEY"),
 		EmailFromAddress: getEnvDefault("EMAIL_FROM_ADDRESS", "onboarding@resend.dev"),
+		LicenseKey:       os.Getenv("SENTINELIX_LICENSE_KEY"),
 	}
 
 	if cfg.DatabaseURL == "" {

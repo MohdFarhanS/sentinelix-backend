@@ -17,6 +17,7 @@ import (
 	redisrepo "github.com/MohdFarhanS/sentinelix-backend/internal/repository/redis"
 	"github.com/MohdFarhanS/sentinelix-backend/internal/usecase"
 	"github.com/MohdFarhanS/sentinelix-backend/pkg/jwt"
+	"github.com/MohdFarhanS/sentinelix-backend/pkg/license"
 	"github.com/rs/zerolog"
 )
 
@@ -49,6 +50,35 @@ func main() {
 	}
 
 	logger := zerolog.New(os.Stdout).With().Timestamp().Logger()
+
+	// Offline Ed25519 license verification (Sprint 11) — never crashes on
+	// missing, expired, or soft-locked keys so ingestion and data access
+	// remain uninterrupted. Never log raw cfg.LicenseKey.
+	licenseVerifier, err := license.NewVerifier()
+	if err != nil {
+		log.Fatalf("failed to initialize license verifier: %v", err)
+	}
+	licenseState, licenseErr := licenseVerifier.Verify(cfg.LicenseKey)
+	if licenseErr != nil {
+		logger.Warn().
+			Err(licenseErr).
+			Str("license_status", string(licenseState.Status)).
+			Msg("license verification did not activate a commercial tier")
+	} else if !licenseState.Valid {
+		logger.Warn().
+			Str("license_status", string(licenseState.Status)).
+			Str("license_tier", string(licenseState.Tier)).
+			Str("license_id", licenseState.LicenseID).
+			Str("customer", licenseState.Customer).
+			Msg(licenseState.Message)
+	} else {
+		logger.Info().
+			Str("license_status", string(licenseState.Status)).
+			Str("license_tier", string(licenseState.Tier)).
+			Str("license_id", licenseState.LicenseID).
+			Str("customer", licenseState.Customer).
+			Msg("offline license verified")
+	}
 
 	// Rate limiters (Sprint 2 + Sprint 9) — tiga instance dari struct yang
 	// sama (redisrepo.RateLimiter), beda konfigurasi (prefix/limit/window)
@@ -116,6 +146,9 @@ func main() {
 	monitorUsecase := usecase.NewMonitorUsecase(monitorRepo, monitorCheckRepo, projectRepo, broadcaster)
 	monitorHandler := deliveryhttp.NewMonitorHandler(monitorUsecase, logger)
 
+	licenseUsecase := usecase.NewLicenseUsecase(licenseVerifier, cfg.LicenseKey, userRepo)
+	licenseHandler := deliveryhttp.NewLicenseHandler(licenseUsecase)
+
 	router := deliveryhttp.NewRouter(
 		authHandler,
 		ingestHandler,
@@ -123,6 +156,7 @@ func main() {
 		issueHandler,
 		alertRuleHandler,
 		monitorHandler,
+		licenseHandler,
 		wsHandler,
 		jwtManager,
 		dashboardRateLimiter,

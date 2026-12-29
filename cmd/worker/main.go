@@ -19,6 +19,7 @@ import (
 	redisrepo "github.com/MohdFarhanS/sentinelix-backend/internal/repository/redis"
 	"github.com/MohdFarhanS/sentinelix-backend/internal/usecase"
 	"github.com/MohdFarhanS/sentinelix-backend/internal/worker"
+	"github.com/MohdFarhanS/sentinelix-backend/pkg/license"
 )
 
 func main() {
@@ -47,6 +48,33 @@ func main() {
 	redisClient := redis.NewClient(opt)
 
 	logger := zerolog.New(os.Stdout).With().Timestamp().Logger()
+
+	// Offline Ed25519 license check (Sprint 11) — worker ingestion and existing
+	// monitoring must continue uninterrupted even when license is missing or
+	// soft-locked (perpetual fallback invariant).
+	licenseVerifier, err := license.NewVerifier()
+	if err != nil {
+		log.Fatalf("failed to initialize license verifier: %v", err)
+	}
+	licenseState, licenseErr := licenseVerifier.Verify(cfg.LicenseKey)
+	if licenseErr != nil {
+		logger.Warn().
+			Err(licenseErr).
+			Str("license_status", string(licenseState.Status)).
+			Msg("worker starting without an active commercial license")
+	} else if !licenseState.Valid {
+		logger.Warn().
+			Str("license_status", string(licenseState.Status)).
+			Str("license_tier", string(licenseState.Tier)).
+			Str("license_id", licenseState.LicenseID).
+			Msg(licenseState.Message)
+	} else {
+		logger.Info().
+			Str("license_status", string(licenseState.Status)).
+			Str("license_tier", string(licenseState.Tier)).
+			Str("license_id", licenseState.LicenseID).
+			Msg("worker offline license verified")
+	}
 
 	issueRepo := postgres.NewIssueRepository(dbPool)
 	eventRepo := postgres.NewEventRepository(dbPool)

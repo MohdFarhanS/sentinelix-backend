@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+cookies.txt
 
 # ==== Go build artifacts ====
 /bin/
@@ -17,8 +20,12 @@
 # Nama binary umum kalau di-build tanpa -o (go build ./cmd/api, ./cmd/worker)
 /api
 /worker
+/status-api
+/keygen
 /cmd/api/api
 /cmd/worker/worker
+/cmd/status-api/status-api
+/cmd/keygen/keygen
 
 # ==== Go module cache (kalau pernah vendor lokal) ====
 /vendor/
@@ -32,6 +39,7 @@ coverage.html
 .vscode/
 .idea/
 *.swp
+.codegraph/
 
 # ==== OS ====
 .DS_Store
