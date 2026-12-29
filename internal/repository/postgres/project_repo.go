@@ -20,14 +20,14 @@ func NewProjectRepository(db *pgxpool.Pool) *ProjectRepository {
 
 func (r *ProjectRepository) GetByAPIKeyHash(ctx context.Context, apiKeyHash string) (*domain.Project, error) {
 	query := `
-		SELECT id, user_id, name, slug, api_key_hash, created_at
+		SELECT id, COALESCE(user_id::text, ''), organization_id, name, slug, api_key_hash, api_key_prefix, created_at
 		FROM projects
 		WHERE api_key_hash = $1
 	`
 
 	var p domain.Project
 	err := r.db.QueryRow(ctx, query, apiKeyHash).Scan(
-		&p.ID, &p.UserID, &p.Name, &p.Slug, &p.APIKeyHash, &p.CreatedAt,
+		&p.ID, &p.UserID, &p.OrganizationID, &p.Name, &p.Slug, &p.APIKeyHash, &p.APIKeyPrefix, &p.CreatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -39,24 +39,29 @@ func (r *ProjectRepository) GetByAPIKeyHash(ctx context.Context, apiKeyHash stri
 }
 
 func (r *ProjectRepository) Create(ctx context.Context, p *domain.Project) error {
+	var userID any
+	if p.UserID != "" {
+		userID = p.UserID
+	}
+
 	query := `
-		INSERT INTO projects (user_id, name, slug, api_key_hash)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO projects (user_id, organization_id, name, slug, api_key_hash, api_key_prefix)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id, created_at
 	`
-	return r.db.QueryRow(ctx, query, p.UserID, p.Name, p.Slug, p.APIKeyHash).
+	return r.db.QueryRow(ctx, query, userID, p.OrganizationID, p.Name, p.Slug, p.APIKeyHash, p.APIKeyPrefix).
 		Scan(&p.ID, &p.CreatedAt)
 }
 
 func (r *ProjectRepository) GetByID(ctx context.Context, id string) (*domain.Project, error) {
 	query := `
-		SELECT id, user_id, name, slug, api_key_hash, created_at
+		SELECT id, COALESCE(user_id::text, ''), organization_id, name, slug, api_key_hash, api_key_prefix, created_at
 		FROM projects
 		WHERE id = $1
 	`
 	var p domain.Project
 	err := r.db.QueryRow(ctx, query, id).Scan(
-		&p.ID, &p.UserID, &p.Name, &p.Slug, &p.APIKeyHash, &p.CreatedAt,
+		&p.ID, &p.UserID, &p.OrganizationID, &p.Name, &p.Slug, &p.APIKeyHash, &p.APIKeyPrefix, &p.CreatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -69,10 +74,11 @@ func (r *ProjectRepository) GetByID(ctx context.Context, id string) (*domain.Pro
 
 func (r *ProjectRepository) ListByUserID(ctx context.Context, userID string) ([]*domain.Project, error) {
 	query := `
-		SELECT id, user_id, name, slug, api_key_hash, created_at
-		FROM projects
-		WHERE user_id = $1
-		ORDER BY created_at DESC
+		SELECT p.id, COALESCE(p.user_id::text, ''), p.organization_id, p.name, p.slug, p.api_key_hash, p.api_key_prefix, p.created_at
+		FROM projects p
+		INNER JOIN organization_members om ON om.organization_id = p.organization_id
+		WHERE om.user_id = $1
+		ORDER BY p.created_at DESC
 	`
 	rows, err := r.db.Query(ctx, query, userID)
 	if err != nil {
@@ -83,7 +89,31 @@ func (r *ProjectRepository) ListByUserID(ctx context.Context, userID string) ([]
 	var projects []*domain.Project
 	for rows.Next() {
 		var p domain.Project
-		if err := rows.Scan(&p.ID, &p.UserID, &p.Name, &p.Slug, &p.APIKeyHash, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.UserID, &p.OrganizationID, &p.Name, &p.Slug, &p.APIKeyHash, &p.APIKeyPrefix, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		projects = append(projects, &p)
+	}
+	return projects, rows.Err()
+}
+
+func (r *ProjectRepository) ListByOrganizationID(ctx context.Context, orgID string) ([]*domain.Project, error) {
+	query := `
+		SELECT id, COALESCE(user_id::text, ''), organization_id, name, slug, api_key_hash, api_key_prefix, created_at
+		FROM projects
+		WHERE organization_id = $1
+		ORDER BY created_at DESC
+	`
+	rows, err := r.db.Query(ctx, query, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var projects []*domain.Project
+	for rows.Next() {
+		var p domain.Project
+		if err := rows.Scan(&p.ID, &p.UserID, &p.OrganizationID, &p.Name, &p.Slug, &p.APIKeyHash, &p.APIKeyPrefix, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		projects = append(projects, &p)

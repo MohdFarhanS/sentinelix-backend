@@ -19,9 +19,16 @@ import (
 // access token pendek itu tidak mengganggu UX.
 const RefreshTokenTTL = 30 * 24 * time.Hour
 
+// OrgCreator creates the default organization for a newly registered user.
+// Satisfied by domain.OrganizationRepository.
+type OrgCreator interface {
+	CreateWithOwner(ctx context.Context, org *domain.Organization, ownerUserID string) error
+}
+
 type AuthUsecase struct {
 	userRepo         domain.UserRepository
 	refreshTokenRepo domain.RefreshTokenRepository
+	orgCreator       OrgCreator
 	jwtManager       *jwt.Manager
 	ipLimiter        domain.RateLimiter
 	emailLimiter     domain.RateLimiter
@@ -30,6 +37,7 @@ type AuthUsecase struct {
 func NewAuthUsecase(
 	userRepo domain.UserRepository,
 	refreshTokenRepo domain.RefreshTokenRepository,
+	orgCreator OrgCreator,
 	jwtManager *jwt.Manager,
 	ipLimiter domain.RateLimiter,
 	emailLimiter domain.RateLimiter,
@@ -37,6 +45,7 @@ func NewAuthUsecase(
 	return &AuthUsecase{
 		userRepo:         userRepo,
 		refreshTokenRepo: refreshTokenRepo,
+		orgCreator:       orgCreator,
 		jwtManager:       jwtManager,
 		ipLimiter:        ipLimiter,
 		emailLimiter:     emailLimiter,
@@ -67,8 +76,9 @@ type RegisterInput struct {
 }
 
 type RegisterOutput struct {
-	ID    string
-	Email string
+	ID             string
+	Email          string
+	OrganizationID string
 }
 
 func (uc *AuthUsecase) Register(ctx context.Context, in RegisterInput) (*RegisterOutput, error) {
@@ -99,7 +109,19 @@ func (uc *AuthUsecase) Register(ctx context.Context, in RegisterInput) (*Registe
 		return nil, err
 	}
 
-	return &RegisterOutput{ID: user.ID, Email: user.Email}, nil
+	var orgID string
+	if uc.orgCreator != nil {
+		defaultOrg := &domain.Organization{
+			Name: "Personal Workspace",
+			Slug: "personal-" + randomSlugSuffix() + "-" + randomSlugSuffix(),
+		}
+		if err := uc.orgCreator.CreateWithOwner(ctx, defaultOrg, user.ID); err != nil {
+			return nil, err
+		}
+		orgID = defaultOrg.ID
+	}
+
+	return &RegisterOutput{ID: user.ID, Email: user.Email, OrganizationID: orgID}, nil
 }
 
 type LoginInput struct {

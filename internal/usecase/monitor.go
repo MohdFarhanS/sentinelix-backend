@@ -27,6 +27,7 @@ type MonitorUsecase struct {
 	monitorRepo      domain.MonitorRepository
 	monitorCheckRepo domain.MonitorCheckRepository
 	projectRepo      domain.ProjectRepository
+	orgRepo          OrgMembershipChecker
 	syncPublisher    MonitorSyncPublisher
 }
 
@@ -34,12 +35,14 @@ func NewMonitorUsecase(
 	monitorRepo domain.MonitorRepository,
 	monitorCheckRepo domain.MonitorCheckRepository,
 	projectRepo domain.ProjectRepository,
+	orgRepo OrgMembershipChecker,
 	syncPublisher MonitorSyncPublisher,
 ) *MonitorUsecase {
 	return &MonitorUsecase{
 		monitorRepo:      monitorRepo,
 		monitorCheckRepo: monitorCheckRepo,
 		projectRepo:      projectRepo,
+		orgRepo:          orgRepo,
 		syncPublisher:    syncPublisher,
 	}
 }
@@ -60,12 +63,8 @@ type CreateMonitorInput struct {
 // diisi di sini — itu tanggung jawab handler (konsisten dengan pola
 // cooldown_minutes default 60 di handler_alert.go, bukan di usecase).
 func (uc *MonitorUsecase) Create(ctx context.Context, in CreateMonitorInput) (*domain.Monitor, error) {
-	project, err := uc.projectRepo.GetByID(ctx, in.ProjectID)
-	if err != nil {
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, in.UserID, in.ProjectID, domain.RoleMember); err != nil {
 		return nil, err
-	}
-	if project.UserID != in.UserID {
-		return nil, ErrForbidden
 	}
 
 	monitor := &domain.Monitor{
@@ -103,37 +102,28 @@ type ListMonitorsInput struct {
 }
 
 func (uc *MonitorUsecase) List(ctx context.Context, in ListMonitorsInput) ([]*domain.Monitor, error) {
-	project, err := uc.projectRepo.GetByID(ctx, in.ProjectID)
-	if err != nil {
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, in.UserID, in.ProjectID, domain.RoleMember); err != nil {
 		return nil, err
-	}
-	if project.UserID != in.UserID {
-		return nil, ErrForbidden
 	}
 
 	return uc.monitorRepo.ListByProjectID(ctx, in.ProjectID)
 }
 
-// getOwnedMonitor — pola sama persis getOwnedIssue/getOwnedAlertRule.
-func (uc *MonitorUsecase) getOwnedMonitor(ctx context.Context, userID, monitorID string) (*domain.Monitor, error) {
+func (uc *MonitorUsecase) getAuthorizedMonitor(ctx context.Context, userID, monitorID, minRole string) (*domain.Monitor, error) {
 	monitor, err := uc.monitorRepo.GetByID(ctx, monitorID)
 	if err != nil {
 		return nil, err
 	}
 
-	project, err := uc.projectRepo.GetByID(ctx, monitor.ProjectID)
-	if err != nil {
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, userID, monitor.ProjectID, minRole); err != nil {
 		return nil, err
-	}
-	if project.UserID != userID {
-		return nil, ErrForbidden
 	}
 
 	return monitor, nil
 }
 
 func (uc *MonitorUsecase) GetByID(ctx context.Context, userID, monitorID string) (*domain.Monitor, error) {
-	return uc.getOwnedMonitor(ctx, userID, monitorID)
+	return uc.getAuthorizedMonitor(ctx, userID, monitorID, domain.RoleMember)
 }
 
 type UpdateMonitorInput struct {
@@ -148,7 +138,7 @@ type UpdateMonitorInput struct {
 }
 
 func (uc *MonitorUsecase) Update(ctx context.Context, in UpdateMonitorInput) (*domain.Monitor, error) {
-	monitor, err := uc.getOwnedMonitor(ctx, in.UserID, in.MonitorID)
+	monitor, err := uc.getAuthorizedMonitor(ctx, in.UserID, in.MonitorID, domain.RoleMember)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +181,7 @@ type DeleteMonitorInput struct {
 }
 
 func (uc *MonitorUsecase) Delete(ctx context.Context, in DeleteMonitorInput) error {
-	if _, err := uc.getOwnedMonitor(ctx, in.UserID, in.MonitorID); err != nil {
+	if _, err := uc.getAuthorizedMonitor(ctx, in.UserID, in.MonitorID, domain.RoleAdmin); err != nil {
 		return err
 	}
 
@@ -216,7 +206,7 @@ type ListMonitorChecksInput struct {
 // concern-nya dashboard read, bukan checker logic — MonitorCheckerUsecase
 // murni soal eksekusi ping + evaluasi status.
 func (uc *MonitorUsecase) ListChecks(ctx context.Context, in ListMonitorChecksInput) ([]*domain.MonitorCheck, error) {
-	if _, err := uc.getOwnedMonitor(ctx, in.UserID, in.MonitorID); err != nil {
+	if _, err := uc.getAuthorizedMonitor(ctx, in.UserID, in.MonitorID, domain.RoleMember); err != nil {
 		return nil, err
 	}
 	return uc.monitorCheckRepo.ListByMonitorID(ctx, in.MonitorID, in.From, in.To)

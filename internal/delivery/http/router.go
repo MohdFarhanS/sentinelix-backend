@@ -7,6 +7,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/MohdFarhanS/sentinelix-backend/internal/domain"
+	"github.com/MohdFarhanS/sentinelix-backend/internal/usecase"
 	"github.com/MohdFarhanS/sentinelix-backend/pkg/jwt"
 )
 
@@ -17,8 +18,10 @@ func NewRouter(
 	issueHandler *IssueHandler,
 	alertRuleHandler *AlertRuleHandler,
 	monitorHandler *MonitorHandler,
+	organizationHandler *OrganizationHandler,
 	licenseHandler *LicenseHandler,
 	wsHandler *WSHandler,
+	orgChecker usecase.OrgMembershipChecker,
 	jwtManager *jwt.Manager,
 	dashboardRateLimiter domain.RateLimiter,
 	frontendURL string,
@@ -29,29 +32,35 @@ func NewRouter(
 	r.Use(middleware.Recoverer)
 	r.Use(CORSMiddleware(frontendURL))
 
-	// /healthz di ROOT (bukan di bawah /api/v1) — konsisten dengan pola
-	// status-api & cmd/worker. Tanpa query DB, semata-mata syarat keep-warm
-	// Render, tidak boleh ikut membangunkan Neon (lihat 05-ARCHITECTURE.md
-	// §6c soal alasan yang sama di status-api).
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 
 	r.Route("/api/v1", func(r chi.Router) {
-		// Publik
+		// Public endpoints
 		r.Post("/auth/register", authHandler.Register)
 		r.Post("/auth/login", authHandler.Login)
 		r.Post("/auth/refresh", authHandler.Refresh)
 		r.Post("/auth/logout", authHandler.Logout)
 		r.Post("/ingest/event", ingestHandler.HandleIngestEvent)
+		r.With(OptionalAuthMiddleware(jwtManager)).Post("/invitations/{token}/accept", organizationHandler.AcceptInvitation)
 
-		// Protected — butuh JWT via httpOnly cookie, DAN kena rate limit
-		// generik 300/menit per user (Sprint 9). Urutan Use() penting:
-		// AuthMiddleware dulu (isi context user_id), baru rate limiter
-		// (baca context itu).
+		// Protected dashboard endpoints (JWT cookie + per-user rate limit)
 		r.Group(func(r chi.Router) {
 			r.Use(AuthMiddleware(jwtManager))
 			r.Use(DashboardRateLimitMiddleware(dashboardRateLimiter))
+
+			// Organizations & RBAC team management
+			r.Get("/organizations", organizationHandler.List)
+			r.Post("/organizations", organizationHandler.Create)
+			r.Route("/organizations/{orgId}", func(r chi.Router) {
+				r.With(RequireOrgRole(orgChecker, domain.RoleMember)).Get("/members", organizationHandler.ListMembers)
+				r.With(RequireOrgRole(orgChecker, domain.RoleAdmin)).Get("/invitations", organizationHandler.ListInvitations)
+				r.With(RequireOrgRole(orgChecker, domain.RoleAdmin)).Post("/invitations", organizationHandler.CreateInvitation)
+				r.With(RequireOrgRole(orgChecker, domain.RoleAdmin)).Delete("/invitations/{invitationId}", organizationHandler.RevokeInvitation)
+				r.With(RequireOrgRole(orgChecker, domain.RoleOwner)).Patch("/members/{userId}", organizationHandler.UpdateMemberRole)
+				r.With(RequireOrgRole(orgChecker, domain.RoleAdmin)).Delete("/members/{userId}", organizationHandler.RemoveMember)
+			})
 
 			r.Post("/projects", projectHandler.Create)
 			r.Get("/projects", projectHandler.List)

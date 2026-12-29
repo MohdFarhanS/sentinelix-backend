@@ -39,6 +39,15 @@ func (m *mockUserReporsitory) FindByEmail(ctx context.Context, email string) (*d
 	return user, nil
 }
 
+func (m *mockUserReporsitory) FindByID(ctx context.Context, id string) (*domain.User, error) {
+	for _, user := range m.users {
+		if user.ID == id {
+			return user, nil
+		}
+	}
+	return nil, domain.ErrUserNotFound
+}
+
 // mockRateLimiter TIDAK dideklarasikan di file ini — sudah ada di
 // ingest_event_test.go (package usecase_test yang sama, embed mock.Mock).
 
@@ -90,7 +99,10 @@ func setupAuthUsecase(ipAllow, emailAllow bool) (*usecase.AuthUsecase, *mockRate
 	refreshTokenRepo := new(mockRefreshTokenRepo)
 	refreshTokenRepo.On("Create", mock.Anything, mock.Anything).Return(nil)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	orgRepo := new(mockOrganizationRepo)
+	orgRepo.On("CreateWithOwner", mock.Anything, mock.AnythingOfType("*domain.Organization"), mock.Anything).Return(nil)
+
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, orgRepo, jwtManager, ipLimiter, emailLimiter)
 	return uc, ipLimiter, emailLimiter, refreshTokenRepo
 }
 
@@ -264,7 +276,7 @@ func TestLogin_RateLimiterError(t *testing.T) {
 	emailLimiter.On("Allow", mock.Anything, mock.Anything).Return(true, nil)
 	refreshTokenRepo := new(mockRefreshTokenRepo)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	_, err := uc.Login(context.Background(), usecase.LoginInput{
 		Email:    "test@sentinelix.com",
@@ -298,7 +310,7 @@ func TestRefresh_Success(t *testing.T) {
 	refreshTokenRepo.On("Revoke", mock.Anything, "rt-1").Return(nil)
 	refreshTokenRepo.On("Create", mock.Anything, mock.Anything).Return(nil)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	out, err := uc.Refresh(context.Background(), "some-raw-refresh-token")
 
@@ -321,7 +333,7 @@ func TestRefresh_TokenNotFound(t *testing.T) {
 	refreshTokenRepo.On("FindByTokenHash", mock.Anything, mock.Anything).
 		Return(nil, domain.ErrRefreshTokenNotFound)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	_, err := uc.Refresh(context.Background(), "nonexistent-token")
 
@@ -343,7 +355,7 @@ func TestRefresh_TokenExpired(t *testing.T) {
 	}
 	refreshTokenRepo.On("FindByTokenHash", mock.Anything, mock.Anything).Return(expired, nil)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	_, err := uc.Refresh(context.Background(), "expired-token")
 
@@ -371,7 +383,7 @@ func TestRefresh_ReuseDetection_RevokesAllSessions(t *testing.T) {
 	refreshTokenRepo.On("FindByTokenHash", mock.Anything, mock.Anything).Return(alreadyRevoked, nil)
 	refreshTokenRepo.On("RevokeAllByUserID", mock.Anything, "user-1").Return(nil)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	_, err := uc.Refresh(context.Background(), "stolen-token")
 
@@ -392,7 +404,7 @@ func TestLogout_Success(t *testing.T) {
 	refreshTokenRepo.On("FindByTokenHash", mock.Anything, mock.Anything).Return(existing, nil)
 	refreshTokenRepo.On("Revoke", mock.Anything, "rt-1").Return(nil)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	err := uc.Logout(context.Background(), "some-token")
 
@@ -413,7 +425,7 @@ func TestLogout_TokenNotFound_StillSucceeds(t *testing.T) {
 	refreshTokenRepo.On("FindByTokenHash", mock.Anything, mock.Anything).
 		Return(nil, domain.ErrRefreshTokenNotFound)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	err := uc.Logout(context.Background(), "already-gone-token")
 
@@ -428,7 +440,7 @@ func TestLogout_EmptyToken_NoRepoCall(t *testing.T) {
 	emailLimiter := new(mockRateLimiter)
 	refreshTokenRepo := new(mockRefreshTokenRepo)
 
-	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, jwtManager, ipLimiter, emailLimiter)
+	uc := usecase.NewAuthUsecase(repo, refreshTokenRepo, nil, jwtManager, ipLimiter, emailLimiter)
 
 	err := uc.Logout(context.Background(), "")
 

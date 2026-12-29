@@ -86,17 +86,18 @@ func main() {
 	ingestRateLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:ingest", 100, time.Minute)
 	loginIPLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:login:ip", 10, 15*time.Minute)
 	loginEmailLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:login:email", 5, 15*time.Minute)
+	inviteAcceptIPLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:invite:accept:ip", 10, 15*time.Minute)
 	dashboardRateLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:dashboard", 300, time.Minute)
 
-	// Wiring audit log (Sprint 9) — dibuat di awal, dipakai projectUsecase
-	// & alertRuleUsecase di bawah (satu repository, dua consumer).
+	// Wiring audit log & organizations (Sprint 9 + Sprint 11)
 	auditLogRepo := postgres.NewAuditLogRepository(dbPool)
+	orgRepo := postgres.NewOrganizationRepository(dbPool)
 
-	// Wiring auth (Sprint 1, rate limiter ditambahkan Sprint 9)
+	// Wiring auth (Sprint 1, rate limiter Sprint 9, default org creation Sprint 11)
 	userRepo := postgres.NewUserRepository(dbPool)
 	refreshTokenRepo := postgres.NewRefreshTokenRepository(dbPool)
 	jwtManager := jwt.NewManager(cfg.JWTSecret, 15*time.Minute)
-	authUsecase := usecase.NewAuthUsecase(userRepo, refreshTokenRepo, jwtManager, loginIPLimiter, loginEmailLimiter)
+	authUsecase := usecase.NewAuthUsecase(userRepo, refreshTokenRepo, orgRepo, jwtManager, loginIPLimiter, loginEmailLimiter)
 	authHandler := deliveryhttp.NewAuthHandler(authUsecase, cfg.Env == "production")
 
 	// Wiring ingest (Sprint 2) — projectRepo di-reuse di bawah buat project & issue usecase
@@ -119,35 +120,32 @@ func main() {
 	broadcaster := redisrepo.NewBroadcaster(redisClient)
 	go ws.RunSubscriber(ctx, hub, broadcaster)
 
-	// Wiring project & issue (prasyarat Sprint 4)
+	// Wiring project & issue (prasyarat Sprint 4, org RBAC Sprint 11)
 	issueRepo := postgres.NewIssueRepository(dbPool)
 	eventRepo := postgres.NewEventRepository(dbPool)
-	projectUsecase := usecase.NewProjectUsecase(projectRepo, auditLogRepo, logger)
-	issueUsecase := usecase.NewIssueUsecase(issueRepo, projectRepo, eventRepo)
+	projectUsecase := usecase.NewProjectUsecase(projectRepo, orgRepo, auditLogRepo, logger)
+	issueUsecase := usecase.NewIssueUsecase(issueRepo, projectRepo, eventRepo, orgRepo)
 	wsHandler := deliveryhttp.NewWSHandler(hub, projectUsecase, logger)
 	projectHandler := deliveryhttp.NewProjectHandler(projectUsecase)
 	issueHandler := deliveryhttp.NewIssueHandler(issueUsecase)
 
-	// Wiring alert rule (Sprint 6) — cuma CRUD di sini (delivery HTTP).
-	// EvaluateAlertUsecase (yang butuh Notifier) TIDAK di-wire di sini
-	// sama sekali — itu murni concern-nya cmd/worker/main.go, API server
-	// tidak pernah mengevaluasi atau mengirim alert secara langsung.
+	// Wiring alert rule (Sprint 6, org RBAC Sprint 11)
 	alertRuleRepo := postgres.NewAlertRuleRepository(dbPool)
-	alertRuleUsecase := usecase.NewAlertRuleUsecase(alertRuleRepo, projectRepo, auditLogRepo, logger)
+	alertRuleUsecase := usecase.NewAlertRuleUsecase(alertRuleRepo, projectRepo, orgRepo, auditLogRepo, logger)
 	alertRuleHandler := deliveryhttp.NewAlertRuleHandler(alertRuleUsecase)
 
-	// Wiring monitor (Sprint 7) — sama prinsipnya seperti alert rule:
-	// cuma CRUD di sini. MonitorCheckerUsecase (yang butuh MonitorNotifier
-	// & benar-benar ping URL) TIDAK di-wire di sini — itu concern
-	// cmd/worker/main.go. broadcaster di-pass sebagai MonitorSyncPublisher
-	// (Publish signature-nya sudah cocok, tidak perlu adapter).
+	// Wiring monitor (Sprint 7, org RBAC Sprint 11)
 	monitorRepo := postgres.NewMonitorRepository(dbPool)
 	monitorCheckRepo := postgres.NewMonitorCheckRepository(dbPool)
-	monitorUsecase := usecase.NewMonitorUsecase(monitorRepo, monitorCheckRepo, projectRepo, broadcaster)
+	monitorUsecase := usecase.NewMonitorUsecase(monitorRepo, monitorCheckRepo, projectRepo, orgRepo, broadcaster)
 	monitorHandler := deliveryhttp.NewMonitorHandler(monitorUsecase, logger)
 
-	licenseUsecase := usecase.NewLicenseUsecase(licenseVerifier, cfg.LicenseKey, userRepo)
+	// License seat counter upgraded in Step 11.2 to count distinct active organization members.
+	licenseUsecase := usecase.NewLicenseUsecase(licenseVerifier, cfg.LicenseKey, orgRepo)
 	licenseHandler := deliveryhttp.NewLicenseHandler(licenseUsecase)
+
+	orgUsecase := usecase.NewOrganizationUsecase(orgRepo, userRepo, auditLogRepo, licenseUsecase, inviteAcceptIPLimiter, cfg.FrontendURL, logger)
+	orgHandler := deliveryhttp.NewOrganizationHandler(orgUsecase, logger)
 
 	router := deliveryhttp.NewRouter(
 		authHandler,
@@ -156,8 +154,10 @@ func main() {
 		issueHandler,
 		alertRuleHandler,
 		monitorHandler,
+		orgHandler,
 		licenseHandler,
 		wsHandler,
+		orgRepo,
 		jwtManager,
 		dashboardRateLimiter,
 		cfg.FrontendURL,

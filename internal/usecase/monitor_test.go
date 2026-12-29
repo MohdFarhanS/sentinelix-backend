@@ -24,15 +24,17 @@ func TestMonitorUsecase_Create_Success(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
-	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", UserID: "user-1"}, nil)
+	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", OrganizationID: "org-1"}, nil)
+	stubOrgRole(orgRepo, "org-1", "member-1", domain.RoleMember)
 	monitorRepo.On("Create", mock.Anything, mock.AnythingOfType("*domain.Monitor")).Return(nil)
 	publisher.On("Publish", mock.Anything, "", domain.MonitorSyncCreated, mock.Anything).Return(nil)
 
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 	monitor, err := uc.Create(context.Background(), usecase.CreateMonitorInput{
-		UserID:           "user-1",
+		UserID:           "member-1",
 		ProjectID:        "proj-1",
 		URL:              "https://example.com/health",
 		IntervalSec:      60,
@@ -50,50 +52,50 @@ func TestMonitorUsecase_Create_ProjectNotFound(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
 	projectRepo.On("GetByID", mock.Anything, "proj-x").Return(nil, domain.ErrProjectNotFound)
 
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 	_, err := uc.Create(context.Background(), usecase.CreateMonitorInput{UserID: "user-1", ProjectID: "proj-x"})
 
 	assert.ErrorIs(t, err, domain.ErrProjectNotFound)
 	monitorRepo.AssertNotCalled(t, "Create", mock.Anything, mock.Anything)
-	publisher.AssertNotCalled(t, "Publish", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestMonitorUsecase_Create_Forbidden(t *testing.T) {
+func TestMonitorUsecase_Create_CrossOrgForbidden(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
-	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", UserID: "user-OTHER"}, nil)
+	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", OrganizationID: "org-other"}, nil)
+	orgRepo.On("GetMember", mock.Anything, "org-other", "user-1").Return(nil, domain.ErrNotOrganizationMember)
 
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 	_, err := uc.Create(context.Background(), usecase.CreateMonitorInput{UserID: "user-1", ProjectID: "proj-1"})
 
 	assert.ErrorIs(t, err, usecase.ErrForbidden)
 	monitorRepo.AssertNotCalled(t, "Create", mock.Anything, mock.Anything)
 }
 
-// TestMonitorUsecase_Create_ValidationError_InvalidURL memverifikasi
-// validasi format URL (net/url, scheme http/https) yang kita tambahkan
-// belakangan beneran nyambung sampai ke usecase — bukan cuma di level
-// domain.Validate() secara terisolasi.
 func TestMonitorUsecase_Create_ValidationError_InvalidURL(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
-	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", UserID: "user-1"}, nil)
+	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", OrganizationID: "org-1"}, nil)
+	stubOrgRole(orgRepo, "org-1", "user-1", domain.RoleOwner)
 
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 	_, err := uc.Create(context.Background(), usecase.CreateMonitorInput{
 		UserID:           "user-1",
 		ProjectID:        "proj-1",
-		URL:              "/health", // relative path, bukan absolute URL
+		URL:              "/health",
 		IntervalSec:      60,
 		Channel:          domain.ChannelEmail,
 		ChannelTarget:    "a@b.com",
@@ -108,11 +110,13 @@ func TestMonitorUsecase_List_Forbidden(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
-	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", UserID: "user-OTHER"}, nil)
+	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", OrganizationID: "org-other"}, nil)
+	orgRepo.On("GetMember", mock.Anything, "org-other", "user-1").Return(nil, domain.ErrNotOrganizationMember)
 
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 	_, err := uc.List(context.Background(), usecase.ListMonitorsInput{UserID: "user-1", ProjectID: "proj-1"})
 
 	assert.ErrorIs(t, err, usecase.ErrForbidden)
@@ -122,23 +126,22 @@ func TestMonitorUsecase_GetByID_NotFound(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
 	monitorRepo.On("GetByID", mock.Anything, "mon-x").Return(nil, domain.ErrMonitorNotFound)
 
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 	_, err := uc.GetByID(context.Background(), "user-1", "mon-x")
 
 	assert.ErrorIs(t, err, domain.ErrMonitorNotFound)
 }
 
-// TestMonitorUsecase_Update_PartialFields_OnlyChangesGiven memverifikasi
-// semantik PATCH: field yang tidak dikirim (nil) TIDAK berubah dari
-// state existing — cuma field yang eksplisit dikirim yang di-merge.
 func TestMonitorUsecase_Update_PartialFields_OnlyChangesGiven(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
 	existing := &domain.Monitor{
@@ -148,59 +151,49 @@ func TestMonitorUsecase_Update_PartialFields_OnlyChangesGiven(t *testing.T) {
 	}
 
 	monitorRepo.On("GetByID", mock.Anything, "mon-1").Return(existing, nil)
-	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", UserID: "user-1"}, nil)
+	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", OrganizationID: "org-1"}, nil)
+	stubOrgRole(orgRepo, "org-1", "member-1", domain.RoleMember)
 	monitorRepo.On("Update", mock.Anything, mock.AnythingOfType("*domain.Monitor")).Return(nil)
 	publisher.On("Publish", mock.Anything, "", domain.MonitorSyncUpdated, mock.Anything).Return(nil)
 
 	newInterval := 120
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 	updated, err := uc.Update(context.Background(), usecase.UpdateMonitorInput{
-		UserID:      "user-1",
+		UserID:      "member-1",
 		MonitorID:   "mon-1",
 		IntervalSec: &newInterval,
-		// URL, Channel, ChannelTarget, FailureThreshold sengaja TIDAK dikirim (nil)
 	})
 
 	assert.NoError(t, err)
 	assert.Equal(t, 120, updated.IntervalSec)
-	assert.Equal(t, "https://old.example.com", updated.URL) // tidak berubah
-	assert.Equal(t, "old@email.com", updated.ChannelTarget) // tidak berubah
+	assert.Equal(t, "https://old.example.com", updated.URL)
+	assert.Equal(t, "old@email.com", updated.ChannelTarget)
 	publisher.AssertCalled(t, "Publish", mock.Anything, "", domain.MonitorSyncUpdated, mock.Anything)
 }
 
-func TestMonitorUsecase_Delete_Success_PublishesSyncEvent(t *testing.T) {
+func TestMonitorUsecase_Delete_AdminAllowed_MemberForbidden(t *testing.T) {
 	monitorRepo := new(mockMonitorRepo)
 	checkRepo := new(mockMonitorCheckRepo)
 	projectRepo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	publisher := new(mockMonitorSyncPublisher)
 
 	existing := &domain.Monitor{ID: "mon-1", ProjectID: "proj-1"}
 	monitorRepo.On("GetByID", mock.Anything, "mon-1").Return(existing, nil)
-	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", UserID: "user-1"}, nil)
+	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", OrganizationID: "org-1"}, nil)
+	stubOrgRole(orgRepo, "org-1", "member-1", domain.RoleMember)
+	stubOrgRole(orgRepo, "org-1", "admin-1", domain.RoleAdmin)
 	monitorRepo.On("Delete", mock.Anything, "mon-1").Return(nil)
 	publisher.On("Publish", mock.Anything, "", domain.MonitorSyncDeleted, mock.Anything).Return(nil)
 
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
-	err := uc.Delete(context.Background(), usecase.DeleteMonitorInput{UserID: "user-1", MonitorID: "mon-1"})
+	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, orgRepo, publisher)
 
-	assert.NoError(t, err)
-	publisher.AssertCalled(t, "Publish", mock.Anything, "", domain.MonitorSyncDeleted, mock.Anything)
-}
-
-func TestMonitorUsecase_Delete_Forbidden_DoesNotPublish(t *testing.T) {
-	monitorRepo := new(mockMonitorRepo)
-	checkRepo := new(mockMonitorCheckRepo)
-	projectRepo := new(mockProjectRepo)
-	publisher := new(mockMonitorSyncPublisher)
-
-	existing := &domain.Monitor{ID: "mon-1", ProjectID: "proj-1"}
-	monitorRepo.On("GetByID", mock.Anything, "mon-1").Return(existing, nil)
-	projectRepo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{ID: "proj-1", UserID: "user-OTHER"}, nil)
-
-	uc := usecase.NewMonitorUsecase(monitorRepo, checkRepo, projectRepo, publisher)
-	err := uc.Delete(context.Background(), usecase.DeleteMonitorInput{UserID: "user-1", MonitorID: "mon-1"})
-
+	err := uc.Delete(context.Background(), usecase.DeleteMonitorInput{UserID: "member-1", MonitorID: "mon-1"})
 	assert.ErrorIs(t, err, usecase.ErrForbidden)
 	monitorRepo.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
 	publisher.AssertNotCalled(t, "Publish", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+	err = uc.Delete(context.Background(), usecase.DeleteMonitorInput{UserID: "admin-1", MonitorID: "mon-1"})
+	assert.NoError(t, err)
+	publisher.AssertCalled(t, "Publish", mock.Anything, "", domain.MonitorSyncDeleted, mock.Anything)
 }

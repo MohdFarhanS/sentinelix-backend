@@ -130,10 +130,14 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]string{
+	resp := map[string]string{
 		"id":    out.ID,
 		"email": out.Email,
-	})
+	}
+	if out.OrganizationID != "" {
+		resp["organization_id"] = out.OrganizationID
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 type loginRequest struct {

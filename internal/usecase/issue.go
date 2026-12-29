@@ -7,19 +7,29 @@ import (
 	"github.com/MohdFarhanS/sentinelix-backend/internal/domain"
 )
 
-// ErrForbidden dipakai kalau project exist tapi bukan milik user yang login.
-// Beda dari domain.ErrProjectNotFound (project memang tidak ada) — biar
-// handler bisa balikin 403 vs 404 secara akurat.
-var ErrForbidden = errors.New("access forbidden: This project does not belong to this user")
+// ErrForbidden is returned when a resource exists (or an organization does not
+// grant membership/role) and the authenticated user lacks permission.
+var ErrForbidden = errors.New("access forbidden: insufficient permissions")
 
 type IssueUsecase struct {
 	issueRepo   domain.IssueRepository
 	projectRepo domain.ProjectRepository
 	eventRepo   domain.EventRepository
+	orgRepo     OrgMembershipChecker
 }
 
-func NewIssueUsecase(issueRepo domain.IssueRepository, projectRepo domain.ProjectRepository, eventRepo domain.EventRepository) *IssueUsecase {
-	return &IssueUsecase{issueRepo: issueRepo, projectRepo: projectRepo, eventRepo: eventRepo}
+func NewIssueUsecase(
+	issueRepo domain.IssueRepository,
+	projectRepo domain.ProjectRepository,
+	eventRepo domain.EventRepository,
+	orgRepo OrgMembershipChecker,
+) *IssueUsecase {
+	return &IssueUsecase{
+		issueRepo:   issueRepo,
+		projectRepo: projectRepo,
+		eventRepo:   eventRepo,
+		orgRepo:     orgRepo,
+	}
 }
 
 type ListIssuesInput struct {
@@ -31,12 +41,8 @@ type ListIssuesInput struct {
 }
 
 func (uc *IssueUsecase) List(ctx context.Context, in ListIssuesInput) (*domain.IssueListResult, error) {
-	project, err := uc.projectRepo.GetByID(ctx, in.ProjectID)
-	if err != nil {
-		return nil, err // termasuk domain.ErrProjectNotFound
-	}
-	if project.UserID != in.UserID {
-		return nil, ErrForbidden
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, in.UserID, in.ProjectID, domain.RoleMember); err != nil {
+		return nil, err
 	}
 
 	return uc.issueRepo.List(ctx, domain.IssueFilter{
@@ -47,22 +53,14 @@ func (uc *IssueUsecase) List(ctx context.Context, in ListIssuesInput) (*domain.I
 	})
 }
 
-// getOwnedIssue ambil issue by ID lalu verifikasi project-nya milik user
-// yang login. Dipakai bareng oleh GetByI & ListEvents biar ownership-check
-// logic tidak duplikat (issue itu anak dari project, event itu anak dari
-// issue, jadi cek ownership selalu lewat issue -> project -> user).
 func (uc *IssueUsecase) getOwnedIssue(ctx context.Context, userID, issueID string) (*domain.Issue, error) {
 	issue, err := uc.issueRepo.GetByID(ctx, issueID)
 	if err != nil {
-		return nil, err // termasuk domain.ErrIssueNotFound
-	}
-
-	project, err := uc.projectRepo.GetByID(ctx, issue.ProjectID)
-	if err != nil {
 		return nil, err
 	}
-	if project.UserID != userID {
-		return nil, ErrForbidden
+
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, userID, issue.ProjectID, domain.RoleMember); err != nil {
+		return nil, err
 	}
 
 	return issue, nil

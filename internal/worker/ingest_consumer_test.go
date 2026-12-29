@@ -36,6 +36,7 @@ type testDeps struct {
 	pool        *pgxpool.Pool
 	redisClient *redis.Client
 	userID      string
+	orgID       string
 }
 
 // newConsumerFunc -- factory, dipakai karena tiap test butuh kombinasi
@@ -50,6 +51,7 @@ func setupDeps(t *testing.T) (testDeps, func(maxDeliveryCount int64, reclaimMinI
 	redisClient := testutil.NewRedisClient(t)
 
 	userRepo := postgres.NewUserRepository(pool)
+	orgRepo := postgres.NewOrganizationRepository(pool)
 	issueRepo := postgres.NewIssueRepository(pool)
 	eventRepo := postgres.NewEventRepository(pool)
 	alertRuleRepo := postgres.NewAlertRuleRepository(pool)
@@ -57,6 +59,9 @@ func setupDeps(t *testing.T) (testDeps, func(maxDeliveryCount int64, reclaimMinI
 
 	user := &domain.User{Email: fmt.Sprintf("test-%d@example.com", time.Now().UnixNano()), PasswordHash: "hash"}
 	require.NoError(t, userRepo.Create(context.Background(), user))
+
+	org := &domain.Organization{Name: "Worker Test Org", Slug: fmt.Sprintf("worker-org-%d", time.Now().UnixNano())}
+	require.NoError(t, orgRepo.CreateWithOwner(context.Background(), org, user.ID))
 
 	groupIssueUsecase := usecase.NewGroupIssueUsecase(issueRepo, eventRepo)
 	evaluateAlertUsecase := usecase.NewEvaluateAlertUsecase(alertRuleRepo, alertLogRepo, issueRepo, eventRepo, noopNotifier{})
@@ -69,7 +74,7 @@ func setupDeps(t *testing.T) (testDeps, func(maxDeliveryCount int64, reclaimMinI
 		)
 	}
 
-	return testDeps{pool: pool, redisClient: redisClient, userID: user.ID}, newConsumer
+	return testDeps{pool: pool, redisClient: redisClient, userID: user.ID, orgID: org.ID}, newConsumer
 }
 
 // insertProjectWithID -- raw SQL, BUKAN lewat ProjectRepository.Create()
@@ -78,12 +83,12 @@ func setupDeps(t *testing.T) (testDeps, func(maxDeliveryCount int64, reclaimMinI
 // row-nya benar-benar ada, supaya bisa kirim event yang mengacu ke ID itu
 // LEBIH DULU, baru insert project-nya belakangan (simulasi "masalah
 // pulih").
-func insertProjectWithID(t *testing.T, pool *pgxpool.Pool, id, userID string) {
+func insertProjectWithID(t *testing.T, pool *pgxpool.Pool, id, userID, orgID string) {
 	t.Helper()
 	_, err := pool.Exec(context.Background(), `
-		INSERT INTO projects (id, user_id, name, slug, api_key_hash)
-		VALUES ($1, $2, $3, $4, $5)
-	`, id, userID, "Delayed Project", fmt.Sprintf("delayed-%d", time.Now().UnixNano()), fmt.Sprintf("hash-%d", time.Now().UnixNano()))
+		INSERT INTO projects (id, user_id, organization_id, name, slug, api_key_hash)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, id, userID, orgID, "Delayed Project", fmt.Sprintf("delayed-%d", time.Now().UnixNano()), fmt.Sprintf("hash-%d", time.Now().UnixNano()))
 	require.NoError(t, err)
 }
 
@@ -198,7 +203,7 @@ func TestIngestConsumer_TransientFailure_SucceedsOnceProjectExists(t *testing.T)
 
 	// "Masalahnya pulih" -- project row sekarang benar-benar ada, dengan
 	// ID yang SAMA PERSIS dengan yang sudah dipakai event di atas.
-	insertProjectWithID(t, deps.pool, projectID, deps.userID)
+	insertProjectWithID(t, deps.pool, projectID, deps.userID, deps.orgID)
 
 	waitUntil(t, 5*time.Second, func() bool { return pendingCount(t, deps.redisClient) == 0 })
 	assert.Equal(t, int64(0), dlqLength(t, deps.redisClient),

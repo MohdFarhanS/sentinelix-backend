@@ -20,7 +20,8 @@ func NewProjectHandler(projectUsecase *usecase.ProjectUsecase) *ProjectHandler {
 }
 
 type createProjectRequest struct {
-	Name string `json:"name"`
+	Name           string `json:"name"`
+	OrganizationID string `json:"organization_id,omitempty"`
 }
 
 func (h *ProjectHandler) Create(w http.ResponseWriter, r *http.Request) {
@@ -37,19 +38,29 @@ func (h *ProjectHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out, err := h.projectUsecase.Create(r.Context(), usecase.CreateProjectInput{
-		UserID: userID,
-		Name:   req.Name,
+		UserID:         userID,
+		OrganizationID: req.OrganizationID,
+		Name:           req.Name,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create project")
+		switch {
+		case errors.Is(err, usecase.ErrForbidden):
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "You do not have access to this organization")
+		case errors.Is(err, domain.ErrOrganizationNotFound):
+			writeError(w, http.StatusNotFound, "ORGANIZATION_NOT_FOUND", "Organization not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to create project")
+		}
 		return
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]string{
-		"id":      out.ID,
-		"name":    out.Name,
-		"slug":    out.Slug,
-		"api_key": out.APIKey,
+		"id":              out.ID,
+		"organization_id": out.OrganizationID,
+		"name":            out.Name,
+		"slug":            out.Slug,
+		"api_key":         out.APIKey,
+		"api_key_prefix":  out.APIKeyPrefix,
 	})
 }
 
@@ -60,8 +71,13 @@ func (h *ProjectHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projects, err := h.projectUsecase.List(r.Context(), userID)
+	orgID := r.URL.Query().Get("organization_id")
+	projects, err := h.projectUsecase.List(r.Context(), userID, orgID)
 	if err != nil {
+		if errors.Is(err, usecase.ErrForbidden) {
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "You do not have access to this organization")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to fetch project list")
 		return
 	}

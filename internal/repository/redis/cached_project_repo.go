@@ -90,6 +90,10 @@ func (r *CachedProjectRepository) ListByUserID(ctx context.Context, userID strin
 	return r.inner.ListByUserID(ctx, userID)
 }
 
+func (r *CachedProjectRepository) ListByOrganizationID(ctx context.Context, orgID string) ([]*domain.Project, error) {
+	return r.inner.ListByOrganizationID(ctx, orgID)
+}
+
 func (r *CachedProjectRepository) Delete(ctx context.Context, id string) error {
 	// Invalidate cache SEGERA saat delete lewat API -- window staleness
 	// jadi cuma berlaku buat kasus DI LUAR alur normal (misal manipulasi

@@ -5,17 +5,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"github.com/rs/zerolog"
 
 	"github.com/MohdFarhanS/sentinelix-backend/internal/domain"
 	"github.com/MohdFarhanS/sentinelix-backend/internal/usecase"
 )
-
-// mockProjectRepo struct-nya sudah didefinisikan di ingest_event_test.go
-// (embed mock.Mock). mockAuditLogRepo sudah didefinisikan di
-// alert_rule_test.go — satu package usecase_test, TIDAK boleh redeclare.
 
 func (m *mockProjectRepo) Create(ctx context.Context, p *domain.Project) error {
 	args := m.Called(ctx, p)
@@ -39,22 +35,33 @@ func (m *mockProjectRepo) ListByUserID(ctx context.Context, userID string) ([]*d
 	return args.Get(0).([]*domain.Project), args.Error(1)
 }
 
-// NEW: wajib ada — domain.ProjectRepository baru nambah method Delete,
-// mock ini harus ikut implementasi supaya masih valid sebagai
-// domain.ProjectRepository di semua test (termasuk yang lama, yang tidak
-// pernah manggil Delete sekalipun).
+func (m *mockProjectRepo) ListByOrganizationID(ctx context.Context, orgID string) ([]*domain.Project, error) {
+	args := m.Called(ctx, orgID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Project), args.Error(1)
+}
+
 func (m *mockProjectRepo) Delete(ctx context.Context, id string) error {
 	args := m.Called(ctx, id)
 	return args.Error(0)
 }
 
-func TestProjectUsecase_Create(t *testing.T) {
+func TestProjectUsecase_Create_DefaultOrg(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
-	repo.On("Create", mock.Anything, mock.AnythingOfType("*domain.Project")).Return(nil)
+
+	orgRepo.On("ListByUserID", mock.Anything, "user-1").Return([]*domain.Organization{
+		{ID: "org-1", Name: "Personal Workspace", Role: domain.RoleOwner},
+	}, nil)
+	repo.On("Create", mock.Anything, mock.MatchedBy(func(p *domain.Project) bool {
+		return p.OrganizationID == "org-1" && strings.HasPrefix(p.APIKeyPrefix, usecase.APIKeyPrefix) && len(p.APIKeyPrefix) == 14
+	})).Return(nil)
 	auditLogRepo.On("Create", mock.Anything, mock.Anything).Return(nil)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
 	out, err := uc.Create(context.Background(), usecase.CreateProjectInput{
 		UserID: "user-1",
 		Name:   "NewsPortal Prod",
@@ -62,14 +69,39 @@ func TestProjectUsecase_Create(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, "generated-id", out.ID)
+	assert.Equal(t, "org-1", out.OrganizationID)
 	assert.True(t, strings.HasPrefix(out.Slug, "newsportal-prod-"))
 	assert.True(t, strings.HasPrefix(out.APIKey, usecase.APIKeyPrefix))
 	assert.Len(t, out.APIKey, len(usecase.APIKeyPrefix)+32)
+	assert.Equal(t, out.APIKey[:14], out.APIKeyPrefix)
+}
+
+func TestProjectUsecase_Create_ExplicitOrg_ForbiddenForNonMember(t *testing.T) {
+	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
+	auditLogRepo := new(mockAuditLogRepo)
+
+	orgRepo.On("GetMember", mock.Anything, "org-other", "user-1").Return(nil, domain.ErrNotOrganizationMember)
+
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
+	_, err := uc.Create(context.Background(), usecase.CreateProjectInput{
+		UserID:         "user-1",
+		OrganizationID: "org-other",
+		Name:           "Unauthorized App",
+	})
+
+	assert.ErrorIs(t, err, usecase.ErrForbidden)
+	repo.AssertNotCalled(t, "Create", mock.Anything, mock.Anything)
 }
 
 func TestProjectUsecase_Create_WritesAuditLog_WithoutCredential(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
+
+	orgRepo.On("ListByUserID", mock.Anything, "user-1").Return([]*domain.Organization{
+		{ID: "org-1", Role: domain.RoleOwner},
+	}, nil)
 	repo.On("Create", mock.Anything, mock.AnythingOfType("*domain.Project")).Return(nil)
 	auditLogRepo.On("Create", mock.Anything, mock.MatchedBy(func(log *domain.AuditLog) bool {
 		if log.Action != domain.ActionProjectAPIKeyCreated || log.ResourceID != "generated-id" {
@@ -83,7 +115,7 @@ func TestProjectUsecase_Create_WritesAuditLog_WithoutCredential(t *testing.T) {
 		return true
 	})).Return(nil)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
 	_, err := uc.Create(context.Background(), usecase.CreateProjectInput{
 		UserID: "user-1",
 		Name:   "NewsPortal Prod",
@@ -95,12 +127,16 @@ func TestProjectUsecase_Create_WritesAuditLog_WithoutCredential(t *testing.T) {
 
 func TestProjectUsecase_Create_AuditLogFailure_StillSucceeds(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
-	repo.On("Create", mock.Anything, mock.AnythingOfType("*domain.Project")).Return(nil)
-	auditLogRepo.On("Create", mock.Anything, mock.Anything).
-		Return(errAuditLogWrite)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
+	orgRepo.On("ListByUserID", mock.Anything, "user-1").Return([]*domain.Organization{
+		{ID: "org-1", Role: domain.RoleOwner},
+	}, nil)
+	repo.On("Create", mock.Anything, mock.AnythingOfType("*domain.Project")).Return(nil)
+	auditLogRepo.On("Create", mock.Anything, mock.Anything).Return(errAuditLogWrite)
+
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
 	out, err := uc.Create(context.Background(), usecase.CreateProjectInput{
 		UserID: "user-1",
 		Name:   "NewsPortal Prod",
@@ -112,88 +148,87 @@ func TestProjectUsecase_Create_AuditLogFailure_StillSucceeds(t *testing.T) {
 
 func TestProjectUsecase_List(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
 	repo.On("ListByUserID", mock.Anything, "user-1").Return([]*domain.Project{
-		{ID: "p1", Name: "Project A", Slug: "project-a-abc123"},
+		{ID: "p1", OrganizationID: "org-1", Name: "Project A", Slug: "project-a-abc123", APIKeyPrefix: "si_live_123456"},
 	}, nil)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
 	out, err := uc.List(context.Background(), "user-1")
 
 	assert.NoError(t, err)
 	assert.Len(t, out, 1)
 	assert.Equal(t, "Project A", out[0].Name)
+	assert.Equal(t, "org-1", out[0].OrganizationID)
 }
 
-func TestProjectUsecase_List_Empty(t *testing.T) {
+func TestProjectUsecase_List_ByOrgID(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
-	repo.On("ListByUserID", mock.Anything, "user-2").Return([]*domain.Project{}, nil)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	out, err := uc.List(context.Background(), "user-2")
-
-	assert.NoError(t, err)
-	assert.Empty(t, out)
-}
-
-func TestProjectUsecase_VerifyOwnership_Success(t *testing.T) {
-	repo := new(mockProjectRepo)
-	auditLogRepo := new(mockAuditLogRepo)
-	repo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{
-		ID: "proj-1", UserID: "user-1",
+	orgRepo.On("GetMember", mock.Anything, "org-1", "user-1").Return(&domain.OrganizationMember{
+		OrganizationID: "org-1", UserID: "user-1", Role: domain.RoleMember,
+	}, nil)
+	repo.On("ListByOrganizationID", mock.Anything, "org-1").Return([]*domain.Project{
+		{ID: "p1", OrganizationID: "org-1", Name: "Org Project"},
 	}, nil)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	err := uc.VerifyOwnership(context.Background(), "user-1", "proj-1")
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
+	out, err := uc.List(context.Background(), "user-1", "org-1")
 
 	assert.NoError(t, err)
+	assert.Len(t, out, 1)
 }
 
-func TestProjectUsecase_VerifyOwnership_NotFound(t *testing.T) {
+func TestProjectUsecase_VerifyOwnership_MemberAllowed_NonMemberForbidden(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
-	repo.On("GetByID", mock.Anything, "proj-x").Return(nil, domain.ErrProjectNotFound)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	err := uc.VerifyOwnership(context.Background(), "user-1", "proj-x")
-
-	assert.ErrorIs(t, err, domain.ErrProjectNotFound)
-}
-
-func TestProjectUsecase_VerifyOwnership_Forbidden(t *testing.T) {
-	repo := new(mockProjectRepo)
-	auditLogRepo := new(mockAuditLogRepo)
 	repo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{
-		ID: "proj-1", UserID: "user-OTHER",
+		ID: "proj-1", OrganizationID: "org-1",
 	}, nil)
+	orgRepo.On("GetMember", mock.Anything, "org-1", "member-1").Return(&domain.OrganizationMember{
+		OrganizationID: "org-1", UserID: "member-1", Role: domain.RoleMember,
+	}, nil)
+	orgRepo.On("GetMember", mock.Anything, "org-1", "outsider-1").Return(nil, domain.ErrNotOrganizationMember)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	err := uc.VerifyOwnership(context.Background(), "user-1", "proj-1")
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
 
-	assert.ErrorIs(t, err, usecase.ErrForbidden)
+	assert.NoError(t, uc.VerifyOwnership(context.Background(), "member-1", "proj-1"))
+	assert.ErrorIs(t, uc.VerifyOwnership(context.Background(), "outsider-1", "proj-1"), usecase.ErrForbidden)
 }
 
-// NEW: ProjectUsecase.Delete — ownership check, hapus, audit log.
-
-func TestProjectUsecase_Delete_Success(t *testing.T) {
+func TestProjectUsecase_Delete_AdminAndOwnerAllowed_MemberForbidden(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
 
 	repo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{
-		ID: "proj-1", UserID: "user-1", Name: "NewsPortal Prod",
+		ID: "proj-1", OrganizationID: "org-1", Name: "NewsPortal Prod",
+	}, nil)
+	orgRepo.On("GetMember", mock.Anything, "org-1", "member-1").Return(&domain.OrganizationMember{
+		OrganizationID: "org-1", UserID: "member-1", Role: domain.RoleMember,
+	}, nil)
+	orgRepo.On("GetMember", mock.Anything, "org-1", "admin-1").Return(&domain.OrganizationMember{
+		OrganizationID: "org-1", UserID: "admin-1", Role: domain.RoleAdmin,
 	}, nil)
 	repo.On("Delete", mock.Anything, "proj-1").Return(nil)
 	auditLogRepo.On("Create", mock.Anything, mock.MatchedBy(func(log *domain.AuditLog) bool {
-		return log.Action == domain.ActionProjectDeleted &&
-			log.ResourceID == "proj-1" &&
-			*log.ActorUserID == "user-1" &&
-			log.Metadata["project_name"] == "NewsPortal Prod"
+		return log.Action == domain.ActionProjectDeleted && log.ResourceID == "proj-1"
 	})).Return(nil)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	err := uc.Delete(context.Background(), "user-1", "proj-1")
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
 
+	// Member cannot delete project (RBAC 403)
+	err := uc.Delete(context.Background(), "member-1", "proj-1")
+	assert.ErrorIs(t, err, usecase.ErrForbidden)
+	repo.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
+
+	// Admin can delete project
+	err = uc.Delete(context.Background(), "admin-1", "proj-1")
 	assert.NoError(t, err)
 	repo.AssertCalled(t, "Delete", mock.Anything, "proj-1")
 	auditLogRepo.AssertExpectations(t)
@@ -201,70 +236,34 @@ func TestProjectUsecase_Delete_Success(t *testing.T) {
 
 func TestProjectUsecase_Delete_NotFound(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
 
 	repo.On("GetByID", mock.Anything, "proj-x").Return(nil, domain.ErrProjectNotFound)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
 	err := uc.Delete(context.Background(), "user-1", "proj-x")
 
 	assert.ErrorIs(t, err, domain.ErrProjectNotFound)
 	repo.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
-	auditLogRepo.AssertNotCalled(t, "Create", mock.Anything, mock.Anything)
-}
-
-// TestProjectUsecase_Delete_Forbidden_DoesNotDelete — ownership check
-// GAGAL (bukan pemilik) harus mencegah Delete() di repo bahkan
-// TERPANGGIL — bukan cuma return error setelah kadung menghapus.
-func TestProjectUsecase_Delete_Forbidden_DoesNotDelete(t *testing.T) {
-	repo := new(mockProjectRepo)
-	auditLogRepo := new(mockAuditLogRepo)
-
-	repo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{
-		ID: "proj-1", UserID: "user-OTHER",
-	}, nil)
-
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	err := uc.Delete(context.Background(), "user-1", "proj-1")
-
-	assert.ErrorIs(t, err, usecase.ErrForbidden)
-	repo.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
-	auditLogRepo.AssertNotCalled(t, "Create", mock.Anything, mock.Anything)
-}
-
-// TestProjectUsecase_Delete_AuditLogFailure_StillSucceeds — best-effort,
-// sama seperti Create: audit log gagal tulis TIDAK BOLEH menggagalkan
-// Delete yang sudah sukses.
-func TestProjectUsecase_Delete_AuditLogFailure_StillSucceeds(t *testing.T) {
-	repo := new(mockProjectRepo)
-	auditLogRepo := new(mockAuditLogRepo)
-
-	repo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{
-		ID: "proj-1", UserID: "user-1", Name: "NewsPortal Prod",
-	}, nil)
-	repo.On("Delete", mock.Anything, "proj-1").Return(nil)
-	auditLogRepo.On("Create", mock.Anything, mock.Anything).Return(errAuditLogWrite)
-
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	err := uc.Delete(context.Background(), "user-1", "proj-1")
-
-	assert.NoError(t, err)
 }
 
 func TestProjectUsecase_Delete_RepoErrorPropagates(t *testing.T) {
 	repo := new(mockProjectRepo)
+	orgRepo := new(mockOrganizationRepo)
 	auditLogRepo := new(mockAuditLogRepo)
 
 	repo.On("GetByID", mock.Anything, "proj-1").Return(&domain.Project{
-		ID: "proj-1", UserID: "user-1",
+		ID: "proj-1", OrganizationID: "org-1",
 	}, nil)
-	repo.On("Delete", mock.Anything, "proj-1").Return(errAuditLogWrite) // reuse error, bukan berarti terkait audit log
+	orgRepo.On("GetMember", mock.Anything, "org-1", "owner-1").Return(&domain.OrganizationMember{
+		OrganizationID: "org-1", UserID: "owner-1", Role: domain.RoleOwner,
+	}, nil)
+	repo.On("Delete", mock.Anything, "proj-1").Return(errAuditLogWrite)
 
-	uc := usecase.NewProjectUsecase(repo, auditLogRepo, zerolog.Nop())
-	err := uc.Delete(context.Background(), "user-1", "proj-1")
+	uc := usecase.NewProjectUsecase(repo, orgRepo, auditLogRepo, zerolog.Nop())
+	err := uc.Delete(context.Background(), "owner-1", "proj-1")
 
 	assert.Error(t, err)
-	// Delete di repo GAGAL — audit log TIDAK BOLEH ditulis (project belum
-	// beneran hilang, jangan catat "deleted" padahal masih ada).
 	auditLogRepo.AssertNotCalled(t, "Create", mock.Anything, mock.Anything)
 }

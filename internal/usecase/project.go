@@ -12,21 +12,34 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// ProjectOrgReader abstracts organization queries needed by ProjectUsecase.
+// Satisfied by domain.OrganizationRepository.
+type ProjectOrgReader interface {
+	OrgMembershipChecker
+	ListByUserID(ctx context.Context, userID string) ([]*domain.Organization, error)
+}
+
 type ProjectUsecase struct {
 	projectRepo  domain.ProjectRepository
+	orgRepo      ProjectOrgReader
 	auditLogRepo domain.AuditLogRepository
 	logger       zerolog.Logger
 }
 
-func NewProjectUsecase(projectRepo domain.ProjectRepository, auditLogRepo domain.AuditLogRepository, logger zerolog.Logger) *ProjectUsecase {
-	return &ProjectUsecase{projectRepo: projectRepo, auditLogRepo: auditLogRepo, logger: logger}
+func NewProjectUsecase(
+	projectRepo domain.ProjectRepository,
+	orgRepo ProjectOrgReader,
+	auditLogRepo domain.AuditLogRepository,
+	logger zerolog.Logger,
+) *ProjectUsecase {
+	return &ProjectUsecase{
+		projectRepo:  projectRepo,
+		orgRepo:      orgRepo,
+		auditLogRepo: auditLogRepo,
+		logger:       logger,
+	}
 }
 
-// writeAuditLog — dipusatkan di sini karena DIPAKAI DUA KALI di dalam
-// struct yang SAMA (Create & Delete) — beda dari kasus AlertRuleUsecase
-// yang punya method sendiri; itu bukan duplikasi lintas-tipe, ini
-// duplikasi ASLI di dalam satu tipe yang sama, jadi extract di sini valid,
-// bukan premature abstraction.
 func (uc *ProjectUsecase) writeAuditLog(ctx context.Context, actorUserID, action, resourceID string, metadata map[string]any) {
 	if err := uc.auditLogRepo.Create(ctx, &domain.AuditLog{
 		ActorUserID:  &actorUserID,
@@ -45,15 +58,18 @@ func (uc *ProjectUsecase) writeAuditLog(ctx context.Context, actorUserID, action
 }
 
 type CreateProjectInput struct {
-	UserID string
-	Name   string
+	UserID         string
+	OrganizationID string
+	Name           string
 }
 
 type CreateProjectOutput struct {
-	ID     string
-	Name   string
-	Slug   string
-	APIKey string
+	ID             string
+	OrganizationID string
+	Name           string
+	Slug           string
+	APIKey         string
+	APIKeyPrefix   string
 }
 
 var slugSanitizer = regexp.MustCompile(`[^a-z0-9]+`)
@@ -69,16 +85,18 @@ func slugify(name string) string {
 }
 
 const APIKeyPrefix = "si_live_"
+const apiKeyDisplayPrefixLen = 14 // e.g. "si_live_a1b2c3" (fits VARCHAR(16))
 
-func generateAPIKey() (plaintext, hash string, err error) {
+func generateAPIKey() (plaintext, hash, prefix string, err error) {
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	plaintext = APIKeyPrefix + hex.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(plaintext))
 	hash = hex.EncodeToString(sum[:])
-	return plaintext, hash, nil
+	prefix = plaintext[:apiKeyDisplayPrefixLen]
+	return plaintext, hash, prefix, nil
 }
 
 func randomSlugSuffix() string {
@@ -88,16 +106,37 @@ func randomSlugSuffix() string {
 }
 
 func (uc *ProjectUsecase) Create(ctx context.Context, in CreateProjectInput) (*CreateProjectOutput, error) {
-	apiKey, apiKeyHash, err := generateAPIKey()
+	orgID := strings.TrimSpace(in.OrganizationID)
+	if orgID != "" {
+		if _, err := AuthorizeOrgRole(ctx, uc.orgRepo, orgID, in.UserID, domain.RoleMember); err != nil {
+			return nil, err
+		}
+	} else {
+		if uc.orgRepo == nil {
+			return nil, domain.ErrOrganizationNotFound
+		}
+		orgs, err := uc.orgRepo.ListByUserID(ctx, in.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if len(orgs) == 0 {
+			return nil, domain.ErrOrganizationNotFound
+		}
+		orgID = orgs[0].ID
+	}
+
+	apiKey, apiKeyHash, apiKeyPrefix, err := generateAPIKey()
 	if err != nil {
 		return nil, err
 	}
 
 	p := &domain.Project{
-		UserID:     in.UserID,
-		Name:       in.Name,
-		Slug:       slugify(in.Name) + "-" + randomSlugSuffix(),
-		APIKeyHash: apiKeyHash,
+		UserID:         in.UserID,
+		OrganizationID: orgID,
+		Name:           in.Name,
+		Slug:           slugify(in.Name) + "-" + randomSlugSuffix(),
+		APIKeyHash:     apiKeyHash,
+		APIKeyPrefix:   apiKeyPrefix,
 	}
 
 	if err := uc.projectRepo.Create(ctx, p); err != nil {
@@ -105,53 +144,74 @@ func (uc *ProjectUsecase) Create(ctx context.Context, in CreateProjectInput) (*C
 	}
 
 	uc.writeAuditLog(ctx, in.UserID, domain.ActionProjectAPIKeyCreated, p.ID, map[string]any{
-		"project_name": p.Name,
+		"project_name":    p.Name,
+		"organization_id": p.OrganizationID,
 	})
 
-	return &CreateProjectOutput{ID: p.ID, Name: p.Name, Slug: p.Slug, APIKey: apiKey}, nil
+	return &CreateProjectOutput{
+		ID:             p.ID,
+		OrganizationID: p.OrganizationID,
+		Name:           p.Name,
+		Slug:           p.Slug,
+		APIKey:         apiKey,
+		APIKeyPrefix:   p.APIKeyPrefix,
+	}, nil
 }
 
 type ProjectSummary struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Slug string `json:"slug"`
+	ID             string `json:"id"`
+	OrganizationID string `json:"organization_id"`
+	Name           string `json:"name"`
+	Slug           string `json:"slug"`
+	APIKeyPrefix   string `json:"api_key_prefix,omitempty"`
 }
 
-func (uc *ProjectUsecase) List(ctx context.Context, userID string) ([]ProjectSummary, error) {
-	projects, err := uc.projectRepo.ListByUserID(ctx, userID)
+func (uc *ProjectUsecase) List(ctx context.Context, userID string, orgID ...string) ([]ProjectSummary, error) {
+	var projects []*domain.Project
+	var err error
+
+	selectedOrg := ""
+	if len(orgID) > 0 {
+		selectedOrg = strings.TrimSpace(orgID[0])
+	}
+
+	if selectedOrg != "" {
+		if _, err := AuthorizeOrgRole(ctx, uc.orgRepo, selectedOrg, userID, domain.RoleMember); err != nil {
+			return nil, err
+		}
+		projects, err = uc.projectRepo.ListByOrganizationID(ctx, selectedOrg)
+	} else {
+		projects, err = uc.projectRepo.ListByUserID(ctx, userID)
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	summaries := make([]ProjectSummary, 0, len(projects))
 	for _, p := range projects {
-		summaries = append(summaries, ProjectSummary{ID: p.ID, Name: p.Name, Slug: p.Slug})
+		summaries = append(summaries, ProjectSummary{
+			ID:             p.ID,
+			OrganizationID: p.OrganizationID,
+			Name:           p.Name,
+			Slug:           p.Slug,
+			APIKeyPrefix:   p.APIKeyPrefix,
+		})
 	}
 	return summaries, nil
 }
 
+// VerifyOwnership checks that userID is at least a member of the project's organization.
 func (uc *ProjectUsecase) VerifyOwnership(ctx context.Context, userID, projectID string) error {
-	project, err := uc.projectRepo.GetByID(ctx, projectID)
-	if err != nil {
-		return err
-	}
-	if project.UserID != userID {
-		return ErrForbidden
-	}
-	return nil
+	_, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, userID, projectID, domain.RoleMember)
+	return err
 }
 
-// Delete — ownership check dulu (pola sama seperti VerifyOwnership /
-// getOwnedAlertRule), baru hapus. Metadata audit log nyimpen nama project
-// (bukan API key/hash-nya — konsisten sama Create) SEBELUM dihapus, karena
-// setelah ini project-nya sudah tidak ada buat dicek lagi.
+// Delete requires admin or owner role in the project's organization.
+// Members are denied with ErrForbidden.
 func (uc *ProjectUsecase) Delete(ctx context.Context, userID, projectID string) error {
-	project, err := uc.projectRepo.GetByID(ctx, projectID)
+	project, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, userID, projectID, domain.RoleAdmin)
 	if err != nil {
 		return err
-	}
-	if project.UserID != userID {
-		return ErrForbidden
 	}
 
 	if err := uc.projectRepo.Delete(ctx, projectID); err != nil {
@@ -159,7 +219,8 @@ func (uc *ProjectUsecase) Delete(ctx context.Context, userID, projectID string) 
 	}
 
 	uc.writeAuditLog(ctx, userID, domain.ActionProjectDeleted, project.ID, map[string]any{
-		"project_name": project.Name,
+		"project_name":    project.Name,
+		"organization_id": project.OrganizationID,
 	})
 
 	return nil

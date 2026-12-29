@@ -16,12 +16,15 @@ func TestProjectRepository_Delete_Success(t *testing.T) {
 	pool := testutil.NewPostgresPool(t)
 	repo := postgres.NewProjectRepository(pool)
 	user := createTestUser(t, pool)
+	org := createTestOrg(t, pool, user.ID)
 
 	project := &domain.Project{
-		UserID:     user.ID,
-		Name:       "To Be Deleted",
-		Slug:       "to-be-deleted-abc123",
-		APIKeyHash: "irrelevant-hash-for-this-test",
+		UserID:         user.ID,
+		OrganizationID: org.ID,
+		Name:           "To Be Deleted",
+		Slug:           "to-be-deleted-abc123",
+		APIKeyHash:     "irrelevant-hash-for-this-test",
+		APIKeyPrefix:   "si_live_111111",
 	}
 	require.NoError(t, repo.Create(context.Background(), project))
 
@@ -36,12 +39,14 @@ func TestProjectRepository_Delete_CascadesToIssues(t *testing.T) {
 	pool := testutil.NewPostgresPool(t)
 	repo := postgres.NewProjectRepository(pool)
 	user := createTestUser(t, pool)
+	org := createTestOrg(t, pool, user.ID)
 
 	project := &domain.Project{
-		UserID:     user.ID,
-		Name:       "Project With Issues",
-		Slug:       "project-with-issues-abc123",
-		APIKeyHash: "irrelevant-hash",
+		UserID:         user.ID,
+		OrganizationID: org.ID,
+		Name:           "Project With Issues",
+		Slug:           "project-with-issues-abc123",
+		APIKeyHash:     "irrelevant-hash",
 	}
 	require.NoError(t, repo.Create(context.Background(), project))
 
@@ -70,12 +75,14 @@ func TestProjectRepository_Delete_CascadesToAlertRules(t *testing.T) {
 	pool := testutil.NewPostgresPool(t)
 	repo := postgres.NewProjectRepository(pool)
 	user := createTestUser(t, pool)
+	org := createTestOrg(t, pool, user.ID)
 
 	project := &domain.Project{
-		UserID:     user.ID,
-		Name:       "Project With Alert Rules",
-		Slug:       "project-with-alert-rules-abc123",
-		APIKeyHash: "irrelevant-hash",
+		UserID:         user.ID,
+		OrganizationID: org.ID,
+		Name:           "Project With Alert Rules",
+		Slug:           "project-with-alert-rules-abc123",
+		APIKeyHash:     "irrelevant-hash",
 	}
 	require.NoError(t, repo.Create(context.Background(), project))
 
@@ -112,12 +119,14 @@ func TestProjectRepository_Delete_CascadesToMonitors(t *testing.T) {
 	pool := testutil.NewPostgresPool(t)
 	repo := postgres.NewProjectRepository(pool)
 	user := createTestUser(t, pool)
+	org := createTestOrg(t, pool, user.ID)
 
 	project := &domain.Project{
-		UserID:     user.ID,
-		Name:       "Project With Monitors",
-		Slug:       "project-with-monitors-abc123",
-		APIKeyHash: "irrelevant-hash",
+		UserID:         user.ID,
+		OrganizationID: org.ID,
+		Name:           "Project With Monitors",
+		Slug:           "project-with-monitors-abc123",
+		APIKeyHash:     "irrelevant-hash",
 	}
 	require.NoError(t, repo.Create(context.Background(), project))
 

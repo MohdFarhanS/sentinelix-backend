@@ -125,8 +125,9 @@ func TestRouter_LicenseEndpointRequiresAuth(t *testing.T) {
 
 	jwtMgr := jwt.NewManager("test-secret-at-least-32-chars-long!", 15*time.Minute)
 	router := NewRouter(
-		nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil,
 		NewLicenseHandler(usecase.NewLicenseUsecase(verifier, "", counter)),
+		nil,
 		nil,
 		jwtMgr,
 		limiter,

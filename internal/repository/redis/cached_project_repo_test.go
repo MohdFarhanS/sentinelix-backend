@@ -42,6 +42,10 @@ func (f *fakeProjectRepo) ListByUserID(ctx context.Context, userID string) ([]*d
 	return nil, nil
 }
 
+func (f *fakeProjectRepo) ListByOrganizationID(ctx context.Context, orgID string) ([]*domain.Project, error) {
+	return nil, nil
+}
+
 func (f *fakeProjectRepo) Delete(ctx context.Context, id string) error { return nil }
 
 func TestCachedProjectRepository_CacheHit_AvoidsInnerCall(t *testing.T) {

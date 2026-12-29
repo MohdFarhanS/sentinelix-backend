@@ -10,6 +10,7 @@ import (
 type AlertRuleUsecase struct {
 	alertRuleRepo domain.AlertRuleRepository
 	projectRepo   domain.ProjectRepository
+	orgRepo       OrgMembershipChecker
 	auditLogRepo  domain.AuditLogRepository
 	logger        zerolog.Logger
 }
@@ -17,12 +18,14 @@ type AlertRuleUsecase struct {
 func NewAlertRuleUsecase(
 	alertRuleRepo domain.AlertRuleRepository,
 	projectRepo domain.ProjectRepository,
+	orgRepo OrgMembershipChecker,
 	auditLogRepo domain.AuditLogRepository,
 	logger zerolog.Logger,
 ) *AlertRuleUsecase {
 	return &AlertRuleUsecase{
 		alertRuleRepo: alertRuleRepo,
 		projectRepo:   projectRepo,
+		orgRepo:       orgRepo,
 		auditLogRepo:  auditLogRepo,
 		logger:        logger,
 	}
@@ -63,12 +66,8 @@ type CreateAlertRuleInput struct {
 }
 
 func (uc *AlertRuleUsecase) Create(ctx context.Context, in CreateAlertRuleInput) (*domain.AlertRule, error) {
-	project, err := uc.projectRepo.GetByID(ctx, in.ProjectID)
-	if err != nil {
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, in.UserID, in.ProjectID, domain.RoleAdmin); err != nil {
 		return nil, err
-	}
-	if project.UserID != in.UserID {
-		return nil, ErrForbidden
 	}
 
 	rule := &domain.AlertRule{
@@ -103,29 +102,21 @@ type ListAlertRulesInput struct {
 }
 
 func (uc *AlertRuleUsecase) List(ctx context.Context, in ListAlertRulesInput) ([]*domain.AlertRule, error) {
-	project, err := uc.projectRepo.GetByID(ctx, in.ProjectID)
-	if err != nil {
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, in.UserID, in.ProjectID, domain.RoleMember); err != nil {
 		return nil, err
-	}
-	if project.UserID != in.UserID {
-		return nil, ErrForbidden
 	}
 
 	return uc.alertRuleRepo.ListByProjectID(ctx, in.ProjectID)
 }
 
-func (uc *AlertRuleUsecase) getOwnedAlertRule(ctx context.Context, userID, ruleID string) (*domain.AlertRule, error) {
+func (uc *AlertRuleUsecase) getAuthorizedAlertRule(ctx context.Context, userID, ruleID, minRole string) (*domain.AlertRule, error) {
 	rule, err := uc.alertRuleRepo.GetByID(ctx, ruleID)
 	if err != nil {
 		return nil, err
 	}
 
-	project, err := uc.projectRepo.GetByID(ctx, rule.ProjectID)
-	if err != nil {
+	if _, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, userID, rule.ProjectID, minRole); err != nil {
 		return nil, err
-	}
-	if project.UserID != userID {
-		return nil, ErrForbidden
 	}
 
 	return rule, nil
@@ -143,7 +134,7 @@ type UpdateAlertRuleInput struct {
 }
 
 func (uc *AlertRuleUsecase) Update(ctx context.Context, in UpdateAlertRuleInput) (*domain.AlertRule, error) {
-	rule, err := uc.getOwnedAlertRule(ctx, in.UserID, in.AlertRuleID)
+	rule, err := uc.getAuthorizedAlertRule(ctx, in.UserID, in.AlertRuleID, domain.RoleAdmin)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +189,7 @@ type DeleteAlertRuleInput struct {
 }
 
 func (uc *AlertRuleUsecase) Delete(ctx context.Context, in DeleteAlertRuleInput) error {
-	rule, err := uc.getOwnedAlertRule(ctx, in.UserID, in.AlertRuleID)
+	rule, err := uc.getAuthorizedAlertRule(ctx, in.UserID, in.AlertRuleID, domain.RoleAdmin)
 	if err != nil {
 		return err
 	}
