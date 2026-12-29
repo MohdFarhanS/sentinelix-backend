@@ -331,6 +331,7 @@ func (uc *OrganizationUsecase) RemoveMember(ctx context.Context, in RemoveMember
 type AcceptInvitationInput struct {
 	Token               string
 	AuthenticatedUserID string
+	ExpectedEmail       string
 	Password            string
 	IP                  string
 }
@@ -367,6 +368,10 @@ func (uc *OrganizationUsecase) AcceptInvitation(ctx context.Context, in AcceptIn
 	}
 	if time.Now().UTC().After(inv.ExpiresAt) {
 		return nil, domain.ErrInvitationExpired
+	}
+
+	if in.ExpectedEmail != "" && !strings.EqualFold(normalizeEmail(in.ExpectedEmail), inv.Email) {
+		return nil, domain.ErrInvitationEmailMismatch
 	}
 
 	var user *domain.User

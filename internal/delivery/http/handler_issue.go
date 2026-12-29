@@ -1,6 +1,7 @@
 package http
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -78,8 +79,6 @@ func (h *IssueHandler) List(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"data": data,
 		"meta": map[string]int{"page": page, "total": result.Total},
@@ -120,8 +119,57 @@ func (h *IssueHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	writeJSON(w, http.StatusOK, issueDetailResponse{
+		ID:        issue.ID,
+		Title:     issue.Title,
+		Level:     issue.Level,
+		Status:    issue.Status,
+		Count:     issue.Count,
+		FirstSeen: issue.FirstSeen.UTC().Format(time.RFC3339),
+		LastSeen:  issue.LastSeen.UTC().Format(time.RFC3339),
+	})
+}
+
+type updateIssueStatusRequest struct {
+	Status string `json:"status"`
+}
+
+func (h *IssueHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
+	userID, ok := UserIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "User not authenticated")
+		return
+	}
+
+	issueID := chi.URLParam(r, "id")
+
+	var req updateIssueStatusRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_BODY", "Invalid request body")
+		return
+	}
+
+	issue, err := h.issueUsecase.UpdateStatus(r.Context(), usecase.UpdateIssueStatusInput{
+		UserID:  userID,
+		IssueID: issueID,
+		Status:  req.Status,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrIssueNotFound):
+			writeError(w, http.StatusNotFound, "ISSUE_NOT_FOUND", "Issue not found")
+		case errors.Is(err, domain.ErrProjectNotFound):
+			writeError(w, http.StatusNotFound, "PROJECT_NOT_FOUND", "Project not found")
+		case errors.Is(err, usecase.ErrForbidden):
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "You don't have access to this issue")
+		case errors.Is(err, domain.ErrInvalidIssueStatus):
+			writeError(w, http.StatusBadRequest, "INVALID_STATUS", "Status must be one of: unresolved, resolved, ignored")
+		default:
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to update issue status")
+		}
+		return
+	}
+
 	writeJSON(w, http.StatusOK, issueDetailResponse{
 		ID:        issue.ID,
 		Title:     issue.Title,
@@ -183,7 +231,5 @@ func (h *IssueHandler) ListEvents(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"data": data})
 }

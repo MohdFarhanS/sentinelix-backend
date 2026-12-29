@@ -136,6 +136,10 @@ func (m *mockUserRepoHTTP) FindByID(ctx context.Context, id string) (*domain.Use
 	}
 	return args.Get(0).(*domain.User), args.Error(1)
 }
+func (m *mockUserRepoHTTP) Count(ctx context.Context) (int, error) {
+	args := m.Called(ctx)
+	return args.Int(0), args.Error(1)
+}
 
 type stubLicenseHTTP struct{ state *license.State }
 
@@ -324,6 +328,9 @@ func (m *mockProjectRepoHTTP) ListByUserID(ctx context.Context, userID string) (
 func (m *mockProjectRepoHTTP) ListByOrganizationID(ctx context.Context, orgID string) ([]*domain.Project, error) {
 	return nil, nil
 }
+func (m *mockProjectRepoHTTP) UpdateAPIKey(ctx context.Context, id, apiKeyHash, apiKeyPrefix string) error {
+	return m.Called(ctx, id, apiKeyHash, apiKeyPrefix).Error(0)
+}
 func (m *mockProjectRepoHTTP) Delete(ctx context.Context, id string) error {
 	return m.Called(ctx, id).Error(0)
 }
@@ -348,7 +355,7 @@ func TestProjectHandler_Delete_RBAC_MemberForbidden_AdminAllowed(t *testing.T) {
 		OrganizationID: "org-1", UserID: "admin-1", Role: domain.RoleAdmin,
 	}, nil)
 
-	projectUC := usecase.NewProjectUsecase(projectRepo, orgRepo, &noopAuditLogRepoHTTP{}, zerolog.Nop())
+	projectUC := usecase.NewProjectUsecase(projectRepo, orgRepo, &noopAuditLogRepoHTTP{}, nil, zerolog.Nop())
 	projectHandler := deliveryhttp.NewProjectHandler(projectUC)
 
 	r := chi.NewRouter()

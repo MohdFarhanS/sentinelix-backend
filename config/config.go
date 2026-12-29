@@ -2,35 +2,50 @@ package config
 
 import (
 	"os"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
 
 type Config struct {
-	DatabaseURL      string
-	RedisURL         string
-	JWTSecret        string
-	Port             string
-	Env              string // "development" | "production" — dipakai buat flag Secure di cookie
-	FrontendURL      string // dipakai buat CORS whitelist (06-ROADMAP.md §6 Security Checklist)
-	ResendAPIKey     string
-	EmailFromAddress string
-	LicenseKey       string
+	DatabaseURL          string
+	RedisURL             string
+	JWTSecret            string
+	Port                 string
+	Env                  string // "development" | "production" — dipakai buat flag Secure di cookie
+	FrontendURL          string // dipakai buat CORS whitelist (06-ROADMAP.md §6 Security Checklist)
+	ResendAPIKey         string
+	SMTPHost             string
+	SMTPPort             string
+	SMTPUser             string
+	SMTPPass             string
+	EmailFromAddress     string
+	LicenseKey           string
+	AllowPublicSignup    bool
+	InitialAdminEmail    string
+	InitialAdminPassword string
 }
 
 func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	cfg := &Config{
-		DatabaseURL:      os.Getenv("DATABASE_URL"),
-		RedisURL:         os.Getenv("REDIS_URL"),
-		JWTSecret:        os.Getenv("JWT_SECRET"),
-		Port:             os.Getenv("PORT"),
-		Env:              getEnvDefault("APP_ENV", "development"),
-		FrontendURL:      getEnvDefault("FRONTEND_URL", "http://localhost:3000"),
-		ResendAPIKey:     os.Getenv("RESEND_API_KEY"),
-		EmailFromAddress: getEnvDefault("EMAIL_FROM_ADDRESS", "onboarding@resend.dev"),
-		LicenseKey:       os.Getenv("SENTINELIX_LICENSE_KEY"),
+		DatabaseURL:          os.Getenv("DATABASE_URL"),
+		RedisURL:             os.Getenv("REDIS_URL"),
+		JWTSecret:            os.Getenv("JWT_SECRET"),
+		Port:                 os.Getenv("PORT"),
+		Env:                  getEnvDefault("APP_ENV", "development"),
+		FrontendURL:          getEnvDefault("FRONTEND_URL", "http://localhost:3000"),
+		ResendAPIKey:         os.Getenv("RESEND_API_KEY"),
+		SMTPHost:             strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		SMTPPort:             getEnvDefault("SMTP_PORT", "587"),
+		SMTPUser:             os.Getenv("SMTP_USER"),
+		SMTPPass:             os.Getenv("SMTP_PASS"),
+		EmailFromAddress:     getEnvDefault("EMAIL_FROM_ADDRESS", "onboarding@resend.dev"),
+		LicenseKey:           os.Getenv("SENTINELIX_LICENSE_KEY"),
+		AllowPublicSignup:    strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PUBLIC_SIGNUP")), "true"),
+		InitialAdminEmail:    strings.TrimSpace(os.Getenv("INITIAL_ADMIN_EMAIL")),
+		InitialAdminPassword: os.Getenv("INITIAL_ADMIN_PASSWORD"),
 	}
 
 	if cfg.DatabaseURL == "" {

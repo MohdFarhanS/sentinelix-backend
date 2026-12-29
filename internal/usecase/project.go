@@ -19,24 +19,33 @@ type ProjectOrgReader interface {
 	ListByUserID(ctx context.Context, userID string) ([]*domain.Organization, error)
 }
 
+// APIKeyCacheInvalidator evicts a cached project entry keyed by its old API key hash.
+// Satisfied by *redisrepo.CachedProjectRepository.
+type APIKeyCacheInvalidator interface {
+	InvalidateAPIKeyCache(ctx context.Context, apiKeyHash string) error
+}
+
 type ProjectUsecase struct {
-	projectRepo  domain.ProjectRepository
-	orgRepo      ProjectOrgReader
-	auditLogRepo domain.AuditLogRepository
-	logger       zerolog.Logger
+	projectRepo         domain.ProjectRepository
+	orgRepo             ProjectOrgReader
+	auditLogRepo        domain.AuditLogRepository
+	keyCacheInvalidator APIKeyCacheInvalidator
+	logger              zerolog.Logger
 }
 
 func NewProjectUsecase(
 	projectRepo domain.ProjectRepository,
 	orgRepo ProjectOrgReader,
 	auditLogRepo domain.AuditLogRepository,
+	keyCacheInvalidator APIKeyCacheInvalidator,
 	logger zerolog.Logger,
 ) *ProjectUsecase {
 	return &ProjectUsecase{
-		projectRepo:  projectRepo,
-		orgRepo:      orgRepo,
-		auditLogRepo: auditLogRepo,
-		logger:       logger,
+		projectRepo:         projectRepo,
+		orgRepo:             orgRepo,
+		auditLogRepo:        auditLogRepo,
+		keyCacheInvalidator: keyCacheInvalidator,
+		logger:              logger,
 	}
 }
 
@@ -206,6 +215,60 @@ func (uc *ProjectUsecase) VerifyOwnership(ctx context.Context, userID, projectID
 	return err
 }
 
+type RotateAPIKeyOutput struct {
+	ID             string
+	OrganizationID string
+	Name           string
+	Slug           string
+	APIKey         string
+	APIKeyPrefix   string
+}
+
+// RotateAPIKey generates a new project API key, updates the stored hash and
+// display prefix without deleting issue history, invalidates the old key from
+// Redis ingest cache, and writes an audit log entry. Requires admin or owner role.
+func (uc *ProjectUsecase) RotateAPIKey(ctx context.Context, userID, projectID string) (*RotateAPIKeyOutput, error) {
+	project, _, err := AuthorizeProjectRole(ctx, uc.projectRepo, uc.orgRepo, userID, projectID, domain.RoleAdmin)
+	if err != nil {
+		return nil, err
+	}
+
+	oldHash := project.APIKeyHash
+	newAPIKey, newHash, newPrefix, err := generateAPIKey()
+	if err != nil {
+		return nil, err
+	}
+
+	if err := uc.projectRepo.UpdateAPIKey(ctx, project.ID, newHash, newPrefix); err != nil {
+		return nil, err
+	}
+
+	if uc.keyCacheInvalidator != nil && oldHash != "" {
+		if cacheErr := uc.keyCacheInvalidator.InvalidateAPIKeyCache(ctx, oldHash); cacheErr != nil {
+			uc.logger.Error().
+				Err(cacheErr).
+				Str("project_id", project.ID).
+				Msg("failed to invalidate rotated project api key cache")
+		}
+	}
+
+	// Never record the raw API key or its hash in audit logs.
+	uc.writeAuditLog(ctx, userID, domain.ActionProjectKeyRotated, project.ID, map[string]any{
+		"project_name":    project.Name,
+		"organization_id": project.OrganizationID,
+		"api_key_prefix":  newPrefix,
+	})
+
+	return &RotateAPIKeyOutput{
+		ID:             project.ID,
+		OrganizationID: project.OrganizationID,
+		Name:           project.Name,
+		Slug:           project.Slug,
+		APIKey:         newAPIKey,
+		APIKeyPrefix:   newPrefix,
+	}, nil
+}
+
 // Delete requires admin or owner role in the project's organization.
 // Members are denied with ErrForbidden.
 func (uc *ProjectUsecase) Delete(ctx context.Context, userID, projectID string) error {
@@ -216,6 +279,15 @@ func (uc *ProjectUsecase) Delete(ctx context.Context, userID, projectID string) 
 
 	if err := uc.projectRepo.Delete(ctx, projectID); err != nil {
 		return err
+	}
+
+	if uc.keyCacheInvalidator != nil && project.APIKeyHash != "" {
+		if cacheErr := uc.keyCacheInvalidator.InvalidateAPIKeyCache(ctx, project.APIKeyHash); cacheErr != nil {
+			uc.logger.Error().
+				Err(cacheErr).
+				Str("project_id", project.ID).
+				Msg("failed to invalidate deleted project api key cache")
+		}
 	}
 
 	uc.writeAuditLog(ctx, userID, domain.ActionProjectDeleted, project.ID, map[string]any{

@@ -44,6 +44,14 @@ func (m *mockIssueRepo) GetByID(ctx context.Context, id string) (*domain.Issue, 
 	return args.Get(0).(*domain.Issue), args.Error(1)
 }
 
+func (m *mockIssueRepo) UpdateStatus(ctx context.Context, id, status string) (*domain.Issue, error) {
+	args := m.Called(ctx, id, status)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.Issue), args.Error(1)
+}
+
 type mockEventRepo struct {
 	mock.Mock
 }

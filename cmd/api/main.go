@@ -9,16 +9,17 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"github.com/rs/zerolog"
 
 	"github.com/MohdFarhanS/sentinelix-backend/config"
 	deliveryhttp "github.com/MohdFarhanS/sentinelix-backend/internal/delivery/http"
 	"github.com/MohdFarhanS/sentinelix-backend/internal/delivery/ws"
+	"github.com/MohdFarhanS/sentinelix-backend/internal/notifier"
 	"github.com/MohdFarhanS/sentinelix-backend/internal/repository/postgres"
 	redisrepo "github.com/MohdFarhanS/sentinelix-backend/internal/repository/redis"
 	"github.com/MohdFarhanS/sentinelix-backend/internal/usecase"
 	"github.com/MohdFarhanS/sentinelix-backend/pkg/jwt"
 	"github.com/MohdFarhanS/sentinelix-backend/pkg/license"
-	"github.com/rs/zerolog"
 )
 
 func main() {
@@ -80,51 +81,87 @@ func main() {
 			Msg("offline license verified")
 	}
 
-	// Rate limiters (Sprint 2 + Sprint 9) — tiga instance dari struct yang
-	// sama (redisrepo.RateLimiter), beda konfigurasi (prefix/limit/window)
-	// di-bind saat construction, bukan lewat interface/method berbeda.
+	// Rate limiters (Sprint 2 + Sprint 9 + Sprint 11)
 	ingestRateLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:ingest", 100, time.Minute)
 	loginIPLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:login:ip", 10, 15*time.Minute)
 	loginEmailLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:login:email", 5, 15*time.Minute)
+	forgotIPLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:forgot_password:ip", 5, 15*time.Minute)
+	forgotEmailLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:forgot_password:email", 3, 15*time.Minute)
+	resetIPLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:reset_password:ip", 10, 15*time.Minute)
 	inviteAcceptIPLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:invite:accept:ip", 10, 15*time.Minute)
 	dashboardRateLimiter := redisrepo.NewRateLimiter(redisClient, "ratelimit:dashboard", 300, time.Minute)
 
-	// Wiring audit log & organizations (Sprint 9 + Sprint 11)
+	// Wiring audit log, organizations, users, and email driver (Sprint 9 + Sprint 11)
 	auditLogRepo := postgres.NewAuditLogRepository(dbPool)
 	orgRepo := postgres.NewOrganizationRepository(dbPool)
-
-	// Wiring auth (Sprint 1, rate limiter Sprint 9, default org creation Sprint 11)
 	userRepo := postgres.NewUserRepository(dbPool)
 	refreshTokenRepo := postgres.NewRefreshTokenRepository(dbPool)
+	passwordResetRepo := postgres.NewPasswordResetTokenRepository(dbPool)
 	jwtManager := jwt.NewManager(cfg.JWTSecret, 15*time.Minute)
-	authUsecase := usecase.NewAuthUsecase(userRepo, refreshTokenRepo, orgRepo, jwtManager, loginIPLimiter, loginEmailLimiter)
+
+	emailSender := notifier.NewEmailSender(notifier.EmailConfig{
+		SMTPHost:     cfg.SMTPHost,
+		SMTPPort:     cfg.SMTPPort,
+		SMTPUser:     cfg.SMTPUser,
+		SMTPPass:     cfg.SMTPPass,
+		ResendAPIKey: cfg.ResendAPIKey,
+		FromAddress:  cfg.EmailFromAddress,
+	}, logger)
+
+	// License seat counter counts distinct active organization members.
+	licenseUsecase := usecase.NewLicenseUsecase(licenseVerifier, cfg.LicenseKey, orgRepo)
+	licenseHandler := deliveryhttp.NewLicenseHandler(licenseUsecase)
+
+	orgUsecase := usecase.NewOrganizationUsecase(orgRepo, userRepo, auditLogRepo, licenseUsecase, inviteAcceptIPLimiter, cfg.FrontendURL, logger)
+	orgHandler := deliveryhttp.NewOrganizationHandler(orgUsecase, logger)
+
+	// Wiring auth (Sprint 1 + Sprint 9 + Sprint 11 bootstrap, auto-lock, forgot/reset password)
+	authUsecase := usecase.NewAuthUsecase(usecase.AuthUsecaseConfig{
+		UserRepo:           userRepo,
+		RefreshTokenRepo:   refreshTokenRepo,
+		PasswordResetRepo:  passwordResetRepo,
+		OrgCreator:         orgRepo,
+		InviteAcceptor:     orgUsecase,
+		AuditLogRepo:       auditLogRepo,
+		EmailSender:        emailSender,
+		JWTManager:         jwtManager,
+		IPLimiter:          loginIPLimiter,
+		EmailLimiter:       loginEmailLimiter,
+		ForgotIPLimiter:    forgotIPLimiter,
+		ForgotEmailLimiter: forgotEmailLimiter,
+		ResetIPLimiter:     resetIPLimiter,
+		AllowPublicSignup:  cfg.AllowPublicSignup,
+		FrontendURL:        cfg.FrontendURL,
+		Logger:             logger,
+	})
+	if bootstrapped, bootErr := authUsecase.BootstrapInitialAdmin(ctx, cfg.InitialAdminEmail, cfg.InitialAdminPassword); bootErr != nil {
+		logger.Warn().Err(bootErr).Msg("initial admin bootstrap skipped due to configuration error")
+	} else if bootstrapped {
+		logger.Info().Str("email", cfg.InitialAdminEmail).Msg("initial owner account bootstrapped from environment")
+	}
 	authHandler := deliveryhttp.NewAuthHandler(authUsecase, cfg.Env == "production")
 
 	// Wiring ingest (Sprint 2) — projectRepo di-reuse di bawah buat project & issue usecase
 	projectRepo := postgres.NewProjectRepository(dbPool)
 	eventQueue := redisrepo.NewEventQueue(redisClient)
-	// cachedProjectRepo — SENGAJA cuma dipakai ingestUsecase di bawah,
-	// BUKAN projectRepo mentah yang dipakai usecase lain (project CRUD,
-	// issue, alert rule, monitor). Alasan: GetByAPIKeyHash adalah hot path
-	// ingest (dipanggil TIAP request), sementara operasi CRUD project
-	// harus selalu baca data ter-terbaru, tidak boleh ikut cache. Lihat
-	// komentar lengkap di cached_project_repo.go soal trade-off TTL.
+	// cachedProjectRepo — dipakai ingestUsecase untuk hot path GetByAPIKeyHash,
+	// dan disuntikkan ke projectUsecase khusus sebagai APIKeyCacheInvalidator
+	// agar rotasi/hapus key langsung menginvalidasi cache Redis.
 	cachedProjectRepo := redisrepo.NewCachedProjectRepository(projectRepo, redisClient)
 	ingestUsecase := usecase.NewIngestEventUsecase(cachedProjectRepo, ingestRateLimiter, eventQueue, logger)
 	ingestHandler := deliveryhttp.NewIngestHandler(ingestUsecase)
 
-	// Wiring WebSocket hub (Sprint 5) — broadcaster di-reuse lagi di
-	// bawah (Sprint 7) buat MonitorSyncPublisher, satu Redis channel
-	// (ws:broadcast) dipakai dua concern berbeda.
+	// Wiring WebSocket hub (Sprint 5) — broadcaster di-reuse buat issue status
+	// update (Sprint 11) dan MonitorSyncPublisher (Sprint 7).
 	hub := ws.NewHub(logger)
 	broadcaster := redisrepo.NewBroadcaster(redisClient)
 	go ws.RunSubscriber(ctx, hub, broadcaster)
 
-	// Wiring project & issue (prasyarat Sprint 4, org RBAC Sprint 11)
+	// Wiring project & issue (prasyarat Sprint 4, org RBAC + rotate-key + issue triage Sprint 11)
 	issueRepo := postgres.NewIssueRepository(dbPool)
 	eventRepo := postgres.NewEventRepository(dbPool)
-	projectUsecase := usecase.NewProjectUsecase(projectRepo, orgRepo, auditLogRepo, logger)
-	issueUsecase := usecase.NewIssueUsecase(issueRepo, projectRepo, eventRepo, orgRepo)
+	projectUsecase := usecase.NewProjectUsecase(projectRepo, orgRepo, auditLogRepo, cachedProjectRepo, logger)
+	issueUsecase := usecase.NewIssueUsecase(issueRepo, projectRepo, eventRepo, orgRepo, auditLogRepo, broadcaster, logger)
 	wsHandler := deliveryhttp.NewWSHandler(hub, projectUsecase, logger)
 	projectHandler := deliveryhttp.NewProjectHandler(projectUsecase)
 	issueHandler := deliveryhttp.NewIssueHandler(issueUsecase)
@@ -139,13 +176,6 @@ func main() {
 	monitorCheckRepo := postgres.NewMonitorCheckRepository(dbPool)
 	monitorUsecase := usecase.NewMonitorUsecase(monitorRepo, monitorCheckRepo, projectRepo, orgRepo, broadcaster)
 	monitorHandler := deliveryhttp.NewMonitorHandler(monitorUsecase, logger)
-
-	// License seat counter upgraded in Step 11.2 to count distinct active organization members.
-	licenseUsecase := usecase.NewLicenseUsecase(licenseVerifier, cfg.LicenseKey, orgRepo)
-	licenseHandler := deliveryhttp.NewLicenseHandler(licenseUsecase)
-
-	orgUsecase := usecase.NewOrganizationUsecase(orgRepo, userRepo, auditLogRepo, licenseUsecase, inviteAcceptIPLimiter, cfg.FrontendURL, logger)
-	orgHandler := deliveryhttp.NewOrganizationHandler(orgUsecase, logger)
 
 	router := deliveryhttp.NewRouter(
 		authHandler,

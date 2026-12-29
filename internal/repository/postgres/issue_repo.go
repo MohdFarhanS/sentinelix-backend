@@ -109,3 +109,26 @@ func (r *IssueRepository) GetByID(ctx context.Context, id string) (*domain.Issue
 	}
 	return &issue, nil
 }
+
+func (r *IssueRepository) UpdateStatus(ctx context.Context, id, status string) (*domain.Issue, error) {
+	query := `
+		UPDATE issues
+		SET status = $2
+		WHERE id = $1
+		RETURNING id, project_id, fingerprint, title, level, status,
+			first_seen, last_seen, count
+	`
+
+	var issue domain.Issue
+	err := r.db.QueryRow(ctx, query, id, status).Scan(
+		&issue.ID, &issue.ProjectID, &issue.Fingerprint, &issue.Title, &issue.Level,
+		&issue.Status, &issue.FirstSeen, &issue.LastSeen, &issue.Count,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrIssueNotFound
+		}
+		return nil, err
+	}
+	return &issue, nil
+}

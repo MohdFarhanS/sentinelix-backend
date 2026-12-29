@@ -121,6 +121,22 @@ func (r *ProjectRepository) ListByOrganizationID(ctx context.Context, orgID stri
 	return projects, rows.Err()
 }
 
+func (r *ProjectRepository) UpdateAPIKey(ctx context.Context, id, apiKeyHash, apiKeyPrefix string) error {
+	query := `
+		UPDATE projects
+		SET api_key_hash = $2, api_key_prefix = $3
+		WHERE id = $1
+	`
+	tag, err := r.db.Exec(ctx, query, id, apiKeyHash, apiKeyPrefix)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrProjectNotFound
+	}
+	return nil
+}
+
 func (r *ProjectRepository) Delete(ctx context.Context, id string) error {
 	query := `DELETE FROM projects WHERE id = $1`
 	_, err := r.db.Exec(ctx, query, id)

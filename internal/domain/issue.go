@@ -38,7 +38,20 @@ const (
 	IssueStatusIgnored    = "ignored"
 )
 
-var ErrIssueNotFound = errors.New("issue not found")
+var (
+	ErrIssueNotFound      = errors.New("issue not found")
+	ErrInvalidIssueStatus = errors.New("invalid issue status")
+)
+
+// IsValidIssueStatus returns true for supported triage states.
+func IsValidIssueStatus(status string) bool {
+	switch status {
+	case IssueStatusUnresolved, IssueStatusResolved, IssueStatusIgnored:
+		return true
+	default:
+		return false
+	}
+}
 
 // IssueRepository didefinisikan di domain (dependency mengarah ke dalam),
 // diimplementasikan konkret di internal/repository/postgres.
@@ -65,4 +78,7 @@ type IssueRepository interface {
 	// GetByID dipakai buat GET /issues/:id. Return domain.ErrIssueNotFound
 	// kalau row tidak ditemukan, biar handler bisa balikin 404 secara akurat
 	GetByID(ctx context.Context, id string) (*Issue, error)
+
+	// UpdateStatus changes an issue's triage status and returns the updated issue.
+	UpdateStatus(ctx context.Context, id, status string) (*Issue, error)
 }

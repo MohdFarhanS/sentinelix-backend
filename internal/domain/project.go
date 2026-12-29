@@ -35,6 +35,9 @@ type ProjectRepository interface {
 	// ListByOrganizationID returns all projects belonging to a specific organization.
 	ListByOrganizationID(ctx context.Context, orgID string) ([]*Project, error)
 
+	// UpdateAPIKey replaces a project's stored API key hash and display prefix.
+	UpdateAPIKey(ctx context.Context, id, apiKeyHash, apiKeyPrefix string) error
+
 	// Delete removes a project; child records cascade via FK constraints.
 	Delete(ctx context.Context, id string) error
 }

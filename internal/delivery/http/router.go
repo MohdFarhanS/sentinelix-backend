@@ -38,10 +38,13 @@ func NewRouter(
 
 	r.Route("/api/v1", func(r chi.Router) {
 		// Public endpoints
+		r.Get("/auth/bootstrap-status", authHandler.BootstrapStatus)
 		r.Post("/auth/register", authHandler.Register)
 		r.Post("/auth/login", authHandler.Login)
 		r.Post("/auth/refresh", authHandler.Refresh)
 		r.Post("/auth/logout", authHandler.Logout)
+		r.Post("/auth/forgot-password", authHandler.ForgotPassword)
+		r.Post("/auth/reset-password", authHandler.ResetPassword)
 		r.Post("/ingest/event", ingestHandler.HandleIngestEvent)
 		r.With(OptionalAuthMiddleware(jwtManager)).Post("/invitations/{token}/accept", organizationHandler.AcceptInvitation)
 
@@ -64,9 +67,11 @@ func NewRouter(
 
 			r.Post("/projects", projectHandler.Create)
 			r.Get("/projects", projectHandler.List)
+			r.Post("/projects/{id}/rotate-key", projectHandler.RotateKey)
 			r.Delete("/projects/{id}", projectHandler.Delete)
 			r.Get("/projects/{projectId}/issues", issueHandler.List)
 			r.Get("/issues/{id}", issueHandler.GetByID)
+			r.Patch("/issues/{id}", issueHandler.UpdateStatus)
 			r.Get("/issues/{id}/events", issueHandler.ListEvents)
 			r.Post("/projects/{projectId}/alert-rules", alertRuleHandler.Create)
 			r.Get("/projects/{projectId}/alert-rules", alertRuleHandler.List)

@@ -94,13 +94,36 @@ func (r *CachedProjectRepository) ListByOrganizationID(ctx context.Context, orgI
 	return r.inner.ListByOrganizationID(ctx, orgID)
 }
 
+func (r *CachedProjectRepository) UpdateAPIKey(ctx context.Context, id, apiKeyHash, apiKeyPrefix string) error {
+	var oldHash string
+	if p, err := r.inner.GetByID(ctx, id); err == nil {
+		oldHash = p.APIKeyHash
+	}
+	if err := r.inner.UpdateAPIKey(ctx, id, apiKeyHash, apiKeyPrefix); err != nil {
+		return err
+	}
+	if oldHash != "" {
+		_ = r.InvalidateAPIKeyCache(ctx, oldHash)
+	}
+	return nil
+}
+
+// InvalidateAPIKeyCache removes the cached project entry for apiKeyHash immediately
+// (best-effort) so rotated or deleted API keys cannot remain usable in ingest cache.
+func (r *CachedProjectRepository) InvalidateAPIKeyCache(ctx context.Context, apiKeyHash string) error {
+	if apiKeyHash == "" {
+		return nil
+	}
+	return r.client.Del(ctx, cacheKeyForAPIKeyHash(apiKeyHash)).Err()
+}
+
 func (r *CachedProjectRepository) Delete(ctx context.Context, id string) error {
 	// Invalidate cache SEGERA saat delete lewat API -- window staleness
 	// jadi cuma berlaku buat kasus DI LUAR alur normal (misal manipulasi
 	// data langsung di DB), bukan buat delete lewat DELETE /projects/:id
 	// yang memang jalur resminya.
 	if p, err := r.inner.GetByID(ctx, id); err == nil {
-		_ = r.client.Del(ctx, cacheKeyForAPIKeyHash(p.APIKeyHash)).Err()
+		_ = r.InvalidateAPIKeyCache(ctx, p.APIKeyHash)
 	}
 	return r.inner.Delete(ctx, id)
 }

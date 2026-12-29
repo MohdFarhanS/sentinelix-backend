@@ -25,8 +25,9 @@ func NewAuthHandler(authUsecase *usecase.AuthUsecase, secureCookie bool) *AuthHa
 }
 
 type registerRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	Email       string `json:"email"`
+	Password    string `json:"password"`
+	InviteToken string `json:"invite_token,omitempty"`
 }
 
 type errorResponse struct {
@@ -105,6 +106,15 @@ func (h *AuthHandler) clearAuthCookies(w http.ResponseWriter) {
 	})
 }
 
+func (h *AuthHandler) BootstrapStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := h.authUsecase.BootstrapStatus(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to determine bootstrap status")
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -113,20 +123,37 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out, err := h.authUsecase.Register(r.Context(), usecase.RegisterInput{
-		Email:    req.Email,
-		Password: req.Password,
+		Email:       req.Email,
+		Password:    req.Password,
+		InviteToken: req.InviteToken,
+		IP:          extractClientIP(r),
 	})
 	if err != nil {
 		var pwErr *domain.PasswordValidationError
-		if errors.As(err, &pwErr) {
+		switch {
+		case errors.As(err, &pwErr):
 			writeError(w, http.StatusBadRequest, "WEAK_PASSWORD", pwErr.Error())
-			return
-		}
-		if errors.Is(err, domain.ErrEmailAlreadyExist) {
+		case errors.Is(err, domain.ErrInvalidEmail):
+			writeError(w, http.StatusBadRequest, "INVALID_EMAIL", "A valid email address is required")
+		case errors.Is(err, domain.ErrPublicSignupDisabled):
+			writeError(w, http.StatusForbidden, "SIGNUP_DISABLED", "Public signup is disabled. Ask an administrator for an invitation.")
+		case errors.Is(err, domain.ErrInvitationEmailMismatch):
+			writeError(w, http.StatusForbidden, "EMAIL_MISMATCH", "Email address does not match this invitation")
+		case errors.Is(err, domain.ErrSeatLimitReached):
+			writeError(w, http.StatusForbidden, "SEAT_LIMIT_REACHED", "Active license seat limit has been reached")
+		case errors.Is(err, domain.ErrInvitationNotFound):
+			writeError(w, http.StatusNotFound, "INVITATION_NOT_FOUND", "Invitation not found")
+		case errors.Is(err, domain.ErrInvitationExpired):
+			writeError(w, http.StatusGone, "INVITATION_EXPIRED", "Invitation has expired")
+		case errors.Is(err, domain.ErrInvitationAlreadyUsed):
+			writeError(w, http.StatusConflict, "INVITATION_ALREADY_USED", "Invitation has already been accepted")
+		case errors.Is(err, domain.ErrEmailAlreadyExist):
 			writeError(w, http.StatusConflict, "EMAIL_EXISTS", "Email is already registered")
-			return
+		case errors.Is(err, usecase.ErrRateLimited):
+			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many registration attempts, please try again later")
+		default:
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Something went wrong on our end")
 		}
-		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Something went wrong on our end")
 		return
 	}
 
@@ -136,6 +163,9 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 	if out.OrganizationID != "" {
 		resp["organization_id"] = out.OrganizationID
+	}
+	if out.Role != "" {
+		resp["role"] = out.Role
 	}
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -222,4 +252,76 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	}
 	h.clearAuthCookies(w)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "logged out"})
+}
+
+type forgotPasswordRequest struct {
+	Email string `json:"email"`
+}
+
+func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
+	var req forgotPasswordRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_BODY", "Invalid request body")
+		return
+	}
+
+	err := h.authUsecase.ForgotPassword(r.Context(), usecase.ForgotPasswordInput{
+		Email: req.Email,
+		IP:    extractClientIP(r),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrInvalidEmail):
+			writeError(w, http.StatusBadRequest, "INVALID_EMAIL", "A valid email address is required")
+		case errors.Is(err, usecase.ErrRateLimited):
+			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many password reset requests, please try again later")
+		default:
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Something went wrong on our end")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"message": "If an account with that email exists, a password reset link has been sent.",
+	})
+}
+
+type resetPasswordRequest struct {
+	Token    string `json:"token"`
+	Password string `json:"password"`
+}
+
+func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
+	var req resetPasswordRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_BODY", "Invalid request body")
+		return
+	}
+
+	err := h.authUsecase.ResetPassword(r.Context(), usecase.ResetPasswordInput{
+		Token:    req.Token,
+		Password: req.Password,
+		IP:       extractClientIP(r),
+	})
+	if err != nil {
+		var pwErr *domain.PasswordValidationError
+		switch {
+		case errors.As(err, &pwErr):
+			writeError(w, http.StatusBadRequest, "WEAK_PASSWORD", pwErr.Error())
+		case errors.Is(err, domain.ErrPasswordResetTokenInvalid),
+			errors.Is(err, domain.ErrPasswordResetTokenExpired),
+			errors.Is(err, domain.ErrPasswordResetTokenUsed):
+			writeError(w, http.StatusBadRequest, "INVALID_RESET_TOKEN", "Password reset token is invalid or has expired")
+		case errors.Is(err, usecase.ErrRateLimited):
+			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many password reset attempts, please try again later")
+		default:
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Something went wrong on our end")
+		}
+		return
+	}
+
+	h.clearAuthCookies(w)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"message": "Password has been reset successfully. Please login with your new password.",
+	})
 }

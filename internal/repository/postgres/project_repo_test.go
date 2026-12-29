@@ -152,3 +152,48 @@ func TestProjectRepository_Delete_NonExistent_NoError(t *testing.T) {
 	err := repo.Delete(context.Background(), "00000000-0000-0000-0000-000000000000")
 	assert.NoError(t, err)
 }
+
+func TestProjectRepository_UpdateAPIKey_PreservesIssues(t *testing.T) {
+	pool := testutil.NewPostgresPool(t)
+	repo := postgres.NewProjectRepository(pool)
+	ctx := context.Background()
+	user := createTestUser(t, pool)
+	org := createTestOrg(t, pool, user.ID)
+
+	project := &domain.Project{
+		UserID:         user.ID,
+		OrganizationID: org.ID,
+		Name:           "Rotatable Project",
+		Slug:           "rotatable-project-abc123",
+		APIKeyHash:     "initial-hash-111",
+		APIKeyPrefix:   "si_live_111111",
+	}
+	require.NoError(t, repo.Create(ctx, project))
+
+	_, err := pool.Exec(ctx, `
+		INSERT INTO issues (project_id, fingerprint, title)
+		VALUES ($1, 'fp-keep', 'Keep This Issue')
+	`, project.ID)
+	require.NoError(t, err)
+
+	require.NoError(t, repo.UpdateAPIKey(ctx, project.ID, "rotated-hash-222", "si_live_222222"))
+
+	// Old hash no longer resolves
+	_, err = repo.GetByAPIKeyHash(ctx, "initial-hash-111")
+	assert.ErrorIs(t, err, domain.ErrProjectNotFound)
+
+	// New hash resolves with updated prefix
+	updated, err := repo.GetByAPIKeyHash(ctx, "rotated-hash-222")
+	require.NoError(t, err)
+	assert.Equal(t, project.ID, updated.ID)
+	assert.Equal(t, "si_live_222222", updated.APIKeyPrefix)
+
+	// Existing issue history is untouched
+	var issueCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM issues WHERE project_id = $1`, project.ID).Scan(&issueCount))
+	assert.Equal(t, 1, issueCount)
+
+	// Unknown project returns ErrProjectNotFound
+	err = repo.UpdateAPIKey(ctx, "00000000-0000-0000-0000-000000000000", "x", "si_live_xxxxxx")
+	assert.ErrorIs(t, err, domain.ErrProjectNotFound)
+}
